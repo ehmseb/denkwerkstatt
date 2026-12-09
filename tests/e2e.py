@@ -726,6 +726,93 @@ async def test_didaktik(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
+KEY = 'sk-test-SCHLUESSEL-0123456789abcdef'
+
+async def direct_ctx(browser, state):
+    """Direktmodus mit OpenAI; der Anbieter wird im Browser abgefangen. state['mode']: ok, fehler, weg, echo."""
+    ctx = await new_ctx(browser)
+    async def provider(r):
+        state.setdefault('seen', []).append((r.request.url, dict(r.request.headers)))
+        m = state.get('mode', 'ok')
+        if m == 'weg': return await r.abort()
+        if m == 'fehler': return await r.fulfill(status=500, content_type='application/json', body='{"error":{"message":"Der Dienst ist überlastet."}}')
+        if m == 'echo': return await r.fulfill(status=401, content_type='application/json', body=json.dumps({'error': {'message': 'Incorrect API key provided: ' + KEY + '. Prüfe deinen Schlüssel.'}}))
+        if r.request.url.endswith('/models'): return await r.fulfill(content_type='application/json', body='{"data":[{"id":"m"}]}')
+        u = next(x['content'] for x in json.loads(r.request.post_data)['messages'] if x['role'] == 'user')
+        d = json.loads(u.split('DATEN:\n\n', 1)[1])
+        a = d.get('abschnitte') or [{'id': 'x'}]
+        res = {'abschnitte': [{'id': x['id'], 'titel': 'T', 'linse': 'L'} for x in a], 'anstoesse': [{'id': a[0]['id'], 'art': 'Frage', 'text': 'Neuer Anstoss', 'schritt': 'S'}]}
+        await r.fulfill(content_type='application/json', body=json.dumps({'choices': [{'message': {'content': json.dumps(res)}}]}))
+    await ctx.route('https://api.openai.com/**', provider)
+    return ctx
+
+async def set_key(pg, remember):
+    await pg.click('#ai'); await pg.wait_for_timeout(200)
+    await pg.check('input[name=conn][value=direct]')
+    await pg.select_option('#ki-prov', 'openai'); await pg.fill('#ki-key', KEY); await pg.fill('#ki-model', 'm')
+    await (pg.check if remember else pg.uncheck)('#ki-remember')
+    await pg.click('#ki-save'); await pg.wait_for_timeout(200)
+
+async def test_fehler_schluessel(browser):
+    print('N  Fehler mitten in der Arbeit, Umgang mit dem Schlüssel')
+    state = {}
+    ctx = await direct_ctx(browser, state); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await set_key(pg, False)
+    await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(200)
+    await pg.click('[data-act=review]'); await pg.wait_for_timeout(400)
+    vorher = await pg.locator('.note.prov').count()
+    check('Prüfen klappt im Direktmodus', vorher >= 1 and any('api.openai.com' in u for u, _ in state['seen']))
+    text = await pg.input_value('#tx-pw1')
+    for mode, wort in (('fehler', 'überlastet'), ('weg', 'Keine Verbindung')):
+        state['mode'] = mode
+        await pg.click('[data-act=review]'); await pg.wait_for_timeout(400)
+        b = pg.locator('[data-act=review]')
+        check(f'Anbieter {mode}: verständliche Meldung', wort in (await pg.text_content('#msg') or ''), await pg.text_content('#msg'))
+        check(f'Anbieter {mode}: Knopf wieder bereit', await b.is_enabled() and (await b.text_content()) == 'Text prüfen')
+        check(f'Anbieter {mode}: eigener Text und bisherige Anstösse bleiben', await pg.input_value('#tx-pw1') == text and await pg.locator('.note.prov').count() == vorher)
+    await pg.reload(); await pg.wait_for_timeout(600)
+    check('nach Fehlern ist nach dem Neuladen nichts verloren', await pg.input_value('#tx-pw1') == text and await pg.locator('.note.prov').count() == vorher)
+    state['mode'] = 'ok'
+    await pg.click('[data-act=review]'); await pg.wait_for_timeout(400)
+    check('nach dem Fehler klappt der nächste Versuch', 'Denkanstösse stehen am Rand' in (await pg.text_content('#msg') or ''))
+    # Lesen: Fehler bei der Landkarte lässt Notizen und Landkarte stehen
+    await pg.click('.seg [data-v=lesen]'); await pg.wait_for_timeout(200)
+    linsen = await pg.locator('.lens').count(); ansicht = await pg.inner_text('#app')
+    state['mode'] = 'fehler'; await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
+    check('Landkarte scheitert: bisherige Landkarte und Notizen bleiben', linsen >= 1 and await pg.inner_text('#app') == ansicht)
+
+    # Schlüssel
+    hdr = [(u, h) for u, h in state['seen'] if KEY in json.dumps(h)]
+    check('Schlüssel geht nur an den Anbieter', hdr and all(u.startswith('https://api.openai.com/') for u, _ in hdr))
+    store = await pg.evaluate('JSON.stringify(Object.assign({}, localStorage))')
+    check('ohne «merken»: Schlüssel nicht im dauerhaften Speicher', KEY not in store)
+    state['mode'] = 'echo'; await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
+    m = await pg.text_content('#msg') or ''
+    check('Anbieter wiederholt den Schlüssel: Meldung zeigt ihn nicht', 'Fehler 401' in m and KEY not in m and KEY[:16] not in m, m)
+    await pg.click('#ai'); await pg.click('#ki-test'); await pg.wait_for_timeout(500)
+    m = await pg.text_content('#ki-status') or ''
+    check('auch der Verbindungstest zeigt den Schlüssel nicht', '401' in m and KEY[:16] not in m, m)
+    await pg.click('#ki-cancel'); state['mode'] = 'ok'
+    async with pg.expect_download() as info:
+        await pg.click('[data-act=dlread]')
+    lese = Path(await (await info.value).path()).read_text(encoding='utf-8')
+    await pg.click('.seg [data-v=schreiben]')
+    async with pg.expect_download() as info:
+        await pg.click('#dlbtn')
+    schreib = Path(await (await info.value).path()).read_text(encoding='utf-8')
+    check('Schlüssel steht in keinem Export', KEY not in lese and KEY not in schreib)
+    neu = await ctx.new_page(); await neu.goto(PAGE); await neu.wait_for_timeout(600)
+    check('ohne «merken»: neuer Tab kennt den Schlüssel nicht', 'einrichten' in (await neu.text_content('#ai') or ''))
+    await neu.close()
+    await set_key(pg, True)
+    neu = await ctx.new_page(); await neu.goto(PAGE); await neu.wait_for_timeout(600)
+    check('mit «merken»: neuer Tab ist bereit', (await neu.text_content('#ai') or '') == 'KI: m')
+    await set_key(neu, False)
+    check('«merken» abwählen entfernt den Schlüssel aus dem dauerhaften Speicher', KEY not in await neu.evaluate('JSON.stringify(Object.assign({}, localStorage))'))
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
 def http(path, data=None, headers=None):
     req = urllib.request.Request(f'http://localhost:{SRV_PORT}{path}', data=json.dumps(data).encode() if data else None, headers=headers or {}, method='POST' if data else 'GET')
     try:
@@ -809,7 +896,7 @@ async def main():
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
                 await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_projects(browser); await test_long(browser)
-                await test_import_logik(browser); await test_didaktik(browser)
+                await test_import_logik(browser); await test_didaktik(browser); await test_fehler_schluessel(browser)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()

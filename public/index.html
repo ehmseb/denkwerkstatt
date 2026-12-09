@@ -406,7 +406,10 @@ async function fetchJSON(url, init) {
   const t = await r.text();
   if (!r.ok) {
     let m = t; try { const j = JSON.parse(t); m = (j.error && (j.error.message || j.error)) || j.message || j.detail || t; } catch (_) {}
-    throw { status: r.status, message: 'Fehler ' + r.status + ': ' + short(typeof m === 'string' ? m : JSON.stringify(m), 220) };
+    /* Manche Anbieter wiederholen den Schlüssel in der Fehlermeldung: vor dem Kürzen entfernen, damit auch kein Teil davon sichtbar wird. */
+    const secrets = Object.entries((init && init.headers) || {}).filter(([k]) => /key|auth|password/i.test(k)).map(([, v]) => String(v).replace(/^Bearer /i, '')).filter(v => v.length >= 6);
+    m = secrets.reduce((a, k) => a.split(k).join('[Schlüssel]'), typeof m === 'string' ? m : JSON.stringify(m));
+    throw { status: r.status, message: 'Fehler ' + r.status + ': ' + short(m, 220) };
   }
   try { return JSON.parse(t); } catch (e) { throw { message: 'Unerwartete Antwort vom Anbieter.' }; }
 }
