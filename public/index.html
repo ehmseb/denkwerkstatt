@@ -251,9 +251,27 @@ function sampleState() {
   return s;
 }
 
+/* Gespeicherten Stand nur übernehmen, was zur Vorlage passt: Fehlende oder falsche Felder kommen aus blank().
+   So startet das Werkzeug auch mit älteren oder beschädigten Daten. */
+function restore(raw) {
+  const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isObj(raw) || raw.v !== 1) return null;
+  const same = (v, d) => Array.isArray(d) ? Array.isArray(v) : d === null ? v === null || isObj(v) : isObj(d) ? isObj(v) : typeof v === typeof d;
+  const fill = (v, d) => { const o = Object.assign({}, d); for (const k in d) if (same(v[k], d[k])) o[k] = v[k]; return o; };
+  const s = fill(raw, blank(HINT[raw.level] ? raw.level : 'mittel'));
+  if (s.mode !== 'lesen' && s.mode !== 'schreiben') s.mode = 'lesen';
+  s.doc = fill(s.doc, { title: '', sections: [] });
+  s.doc.sections = s.doc.sections.filter(x => isObj(x) && typeof x.id === 'string' && typeof x.text === 'string').map(x => ({ id: x.id, head: String(x.head || ''), text: x.text }));
+  s.w = fill(s.w, blank().w);
+  s.w.parts = s.w.parts.filter(x => isObj(x) && typeof x.id === 'string').map(x => ({ id: x.id, h: String(x.h || ''), stich: String(x.stich || ''), text: String(x.text || '') }));
+  if (!s.w.parts.length) s.w.parts = blank().w.parts;
+  s.notes = s.notes.filter(isObj); s.prov = s.prov.filter(isObj);
+  if (s.cmp !== null) s.cmp = { getroffen: arr(s.cmp.getroffen).map(String), frage: String(s.cmp.frage || '') };
+  return s;
+}
 let S = null;
-try { S = JSON.parse(localStorage.getItem(KEY)); } catch (e) { S = null; }
-if (!S || S.v !== 1) S = sampleState();
+try { S = restore(JSON.parse(localStorage.getItem(KEY))); } catch (e) { S = null; }
+if (!S) S = sampleState();
 let saveT;
 function save() { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }, 300); }
 

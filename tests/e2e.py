@@ -6,13 +6,17 @@ Prüft alle drei Verbindungsarten mit simulierten Antworten:
   B  Server-Modus über server.js mit Passwort und Modellwahl
   C  Direktmodus mit eigenem Schlüssel gegen einen OpenAI-kompatiblen Mock
   D  Textauswahl auf Touch-Geräten bei 390 px
+  E  Antworten des Modells, die kein sauberes JSON sind
+  F  Beschädigter oder alter Speicher im Browser
+  G  Inhalt aus Modell, Datei und Speicher wird nie zu HTML
+  H  Tauglich als Claude-Artefakt: nur erlaubte CDNs, keine Browser-Dialoge
 
 Vorbereitung (einmalig):
   cd tests && npm install
   pip install playwright python-docx && python -m playwright install chromium
 Start:  python tests/e2e.py      (Exit-Code 0 = alles grün)
 """
-import asyncio, json, os, socket, subprocess, sys, tempfile, time, urllib.request, urllib.error
+import asyncio, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request, urllib.error
 from pathlib import Path
 from playwright.async_api import async_playwright
 
@@ -176,6 +180,192 @@ async def test_touch(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
+# ---------- E  Antworten, die kein sauberes JSON sind ----------
+
+def claude_stub(answer_js):
+    """window.claude nachbilden; answer_js ist ein JS-Ausdruck, der aus prompt die Antwort baut."""
+    return "window.claude = { use: async (n) => n === 'sample' ? async (prompt) => ({ text: (" + answer_js + ") }) : null };"
+
+async def test_antworten(browser):
+    print('E  Antworten ohne sauberes JSON')
+    ctx = await new_ctx(browser); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    # So antworten echte Modelle: mit Codeblock, mit Text drumherum, mit } in einem Wert
+    ok = await pg.evaluate("""() => [
+      '```json\\n{"a":1}\\n```', '```\\n{"a":1}\\n```', 'Gern, hier ist die Antwort:\\n{"a":1}\\nViel Erfolg!',
+      '  {"a":1}  ', 'Text {"a":"x}y"} Ende'
+    ].map(t => { try { const r = parseJSON(t); return r.a === 1 || r.a === 'x}y'; } catch (e) { return false; } })""")
+    check('lesbare Antworten trotz Codeblock oder Text drumherum', all(ok), str(ok))
+    bad = await pg.evaluate("""() => ['', '   ', 'Leider kann ich das nicht.', '{"a":1', '```json\\n{"a":\\n```', null, undefined]
+      .map(t => { try { parseJSON(t); return 'kein Fehler'; } catch (e) { return e && typeof e.message === 'string' && e.message.includes('nicht lesbar') ? 'ok' : String(e); } })""")
+    check('unlesbare Antworten ergeben eine verständliche Meldung', all(x == 'ok' for x in bad), str(bad))
+    await ctx.close()
+    # Im Werkzeug: Eine unlesbare Antwort zerstört nichts
+    ctx = await new_ctx(browser)
+    await ctx.add_init_script(claude_stub("'Das kann ich leider nicht beantworten.'"))
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    before = await pg.locator('.lens').count()
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(500)
+    check('unlesbare Antwort: Meldung erscheint', 'nicht lesbar' in (await pg.text_content('#msg') or ''))
+    check('unlesbare Antwort: bestehende Landkarte bleibt', before > 0 and await pg.locator('.lens').count() == before)
+    b = pg.locator('[data-act=map]')
+    check('unlesbare Antwort: Knopf wieder bereit', await b.is_enabled() and 'Denke nach' not in await b.text_content())
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+# ---------- F  Beschädigter oder alter Speicher ----------
+
+async def test_speicher(browser):
+    print('F  Beschädigter oder alter Speicher')
+    faelle = {
+        'kein JSON': 'kein json{',
+        'null': 'null',
+        'Liste statt Objekt': '[]',
+        'alte Version': json.dumps({'v': 0, 'mode': 'lesen'}),
+        'nur Version': json.dumps({'v': 1}),
+        'Schreiben ohne Text-Teil': json.dumps({'v': 1, 'mode': 'schreiben', 'level': 'mittel'}),
+        'Felder mit falschem Typ': json.dumps({'v': 1, 'mode': 'lesen', 'level': 'gibtsnicht', 'doc': None, 'notes': None, 'prov': {}, 'map': None, 'w': {'parts': None}}),
+    }
+    for name, raw in faelle.items():
+        ctx = await new_ctx(browser, stub=True)
+        await ctx.add_init_script('localStorage.setItem("denkwerkstatt-v1", ' + json.dumps(raw) + ')')
+        pg = await ctx.new_page(); errs = watch(pg)
+        await pg.goto(PAGE); await pg.wait_for_timeout(600)
+        await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(150)
+        await pg.click('.seg [data-v=lesen]'); await pg.wait_for_timeout(150)
+        usable = await pg.locator('#app > *').count() > 0 and await pg.locator('[data-act=map], #file, [data-act=paste]').count() > 0
+        check(f'Speicher «{name}»: Werkzeug startet und bleibt bedienbar', usable and not errs, '; '.join(errs)[:200])
+        await ctx.close()
+    # Gültige Arbeit übersteht das Neuladen vollständig
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await pg.fill('#purpose', 'Mein eigenes Leseziel für den Test'); await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
+    await pg.locator('[data-act=drop]').first.click(); await pg.fill('#dlgta', 'passt nicht'); await pg.click('#dlgok'); await pg.wait_for_timeout(150)
+    await pg.fill('#kern', 'Meine Kernpunkte bleiben erhalten.')
+    await pg.click('.seg [data-v=schreiben]'); await pg.click('[data-act=level][data-v=stark]')
+    await pg.locator('textarea.prose').nth(1).fill('Mein eigener Absatz.'); await pg.wait_for_timeout(600)
+    await pg.reload(); await pg.wait_for_timeout(800)
+    kept = [await pg.locator('textarea.prose').nth(1).input_value() == 'Mein eigener Absatz.',
+            await pg.get_attribute('[data-act=level][data-v=stark]', 'aria-pressed') == 'true']
+    await pg.click('.seg [data-v=lesen]'); await pg.wait_for_timeout(200)
+    kept += [await pg.input_value('#purpose') == 'Mein eigenes Leseziel für den Test', await pg.input_value('#kern') == 'Meine Kernpunkte bleiben erhalten.',
+             await pg.locator('.lens').count() >= 1, 'passt nicht' in await pg.inner_text('#app')]
+    check('Arbeit übersteht Neuladen: Text, Stufe, Leseziel, Kernpunkte, Landkarte, verworfener Anstoss', all(kept), str(kept))
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+    ctx = await new_ctx(browser, stub=True)
+    await ctx.add_init_script('localStorage.setItem("denkwerkstatt-ki", "{kaputt")')
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(600)
+    await pg.click('#ai'); await pg.wait_for_timeout(200)
+    check('kaputte KI-Einstellungen: Dialog öffnet ohne Fehler', await pg.is_visible('#kidlg') and not errs, '; '.join(errs)[:200])
+    await ctx.close()
+
+# ---------- G  Fremder Inhalt wird nie zu HTML ----------
+
+X = '<img src=x onerror="window.__xss=(window.__xss||0)+1"><svg onload="window.__xss=(window.__xss||0)+1"></svg>'
+XID = 's1" onmouseover="window.__xss=1'
+
+async def no_injection(pg, where):
+    r = await pg.evaluate("""() => {
+      const on = [...document.querySelectorAll('*')].flatMap(e => [...e.attributes].filter(a => /^on/i.test(a.name)).map(a => e.tagName + '[' + a.name + ']'));
+      return { xss: window.__xss || 0, on, img: document.querySelectorAll('img[src="x"]').length, shown: document.body.innerText.includes('onerror=') };
+    }""")
+    check(f'{where}: kein eingeschleustes HTML', r['xss'] == 0 and not r['on'] and r['img'] == 0, str(r))
+    check(f'{where}: Inhalt als Text sichtbar', r['shown'])
+
+async def test_kein_html(browser):
+    print('G  Fremder Inhalt wird nie zu HTML')
+    # aus dem Modell
+    ans = ("(() => { const d = JSON.parse(prompt.match(/DATEN:\\n\\n([\\s\\S]*)$/)[1]); const X = " + json.dumps(X) + ";"
+           " if (prompt.includes('Landkarte')) return JSON.stringify({ abschnitte: d.abschnitte.map(a => ({ id: a.id, titel: X, linse: X })), anstoesse: [{ id: d.abschnitte[0].id, art: X, text: X, schritt: X }] });"
+           " if (prompt.includes('Kernpunkte formuliert')) return JSON.stringify({ getroffen: [X], luecken: [{ id: d.abschnitte[0].id, text: X, schritt: X }], lesarten: [], frage: X });"
+           " if (prompt.includes('drei deutlich verschiedene')) return JSON.stringify({ varianten: [{ label: X, text: X }] });"
+           " return JSON.stringify({ anstoesse: [{ id: 'gesamt', art: X, text: X, schritt: X }] }); })()")
+    ctx = await new_ctx(browser); await ctx.add_init_script(claude_stub(ans))
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
+    await pg.fill('#kern', ' '.join(['wort'] * 30)); await pg.click('[data-act=compare]'); await pg.wait_for_timeout(400)
+    await no_injection(pg, 'Modell, Lesen')
+    await pg.click('.seg [data-v=schreiben]')
+    await pg.locator('[data-part] [data-act=variants]').nth(0).click(); await pg.wait_for_timeout(300)
+    await pg.click('[data-act=review]'); await pg.wait_for_timeout(300)
+    await no_injection(pg, 'Modell, Schreiben')
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+    # aus einer Datei: Name und Inhalt
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await pg.set_input_files('#file', {'name': X + '.txt', 'mimeType': 'text/plain', 'buffer': (X + '\n\nEin Absatz mit ' + X + ' mitten im Text.\n').encode()})
+    await pg.wait_for_timeout(600)
+    await no_injection(pg, 'Datei')
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+    # aus dem Speicher, auch in Attributen (ids)
+    st = {'v': 1, 'mode': 'lesen', 'level': 'mittel', 'sample': False, 'doc': {'title': X, 'sections': [{'id': XID, 'head': X, 'text': 'Vorher ' + X + ' nachher.'}]},
+          'purpose': X, 'lens': X, 'map': {XID: {'titel': X, 'linse': X}}, 'notes': [{'id': XID, 'sec': XID, 'quote': X, 'text': X}],
+          'prov': [{'id': XID, 'mode': 'lesen', 'src': 'karte', 'sec': XID, 'art': X, 'text': X, 'schritt': X, 'status': 'verworfen', 'grund': X},
+                   {'id': XID + '2', 'mode': 'schreiben', 'src': 'pruefen', 'sec': XID, 'art': X, 'text': X, 'schritt': X, 'status': 'offen', 'grund': ''}],
+          'cmp': {'getroffen': [X], 'frage': X}, 'kern': X, 'auto': False, 'focusPart': '',
+          'w': {'titel': X, 'ziel': X, 'publikum': X, 'kern': X, 'parts': [{'id': XID, 'h': X, 'stich': X, 'text': X}], 'aiw': 0, 'refl': X},
+          'variants': {XID: {'items': [{'label': X, 'text': X}], 'base': '', 'range': None}}}
+    ctx = await new_ctx(browser, stub=True)
+    await ctx.add_init_script('localStorage.setItem("denkwerkstatt-v1", ' + json.dumps(json.dumps(st)) + ')')
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await no_injection(pg, 'Speicher, Lesen')
+    await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(200)
+    await no_injection(pg, 'Speicher, Schreiben')
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+# ---------- H  Tauglich als Claude-Artefakt ----------
+
+CDN = ('cdnjs.cloudflare.com', 'cdn.jsdelivr.net', 'unpkg.com')
+
+async def test_artefakt(browser, fx: Path):
+    print('H  Tauglich als Claude-Artefakt')
+    ctx = await browser.new_context(viewport={'width': 1280, 'height': 900})
+    fremd = []
+    async def route(r):
+        u = urllib.parse.urlparse(r.request.url)
+        if u.scheme in ('file', 'data', 'blob'): return await r.continue_()
+        if u.hostname in CDN:
+            if 'pdfjs-dist' in u.path: return await r.fulfill(path=LIB / 'pdfjs-dist' / 'build' / u.path.split('/')[-1], content_type='text/javascript')
+            if 'mammoth' in u.path: return await r.fulfill(path=LIB / 'mammoth' / 'mammoth.browser.min.js', content_type='text/javascript')
+            return await r.abort()
+        fremd.append((r.request.resource_type, u.hostname)); await r.abort()   # wie die Sperre im Artefakt
+    await ctx.route('**/*', route)
+    await ctx.add_init_script(STUB + "window.__dlg = 0; ['alert','confirm','prompt'].forEach(n => { window[n] = () => { window.__dlg++; return null; }; });")
+    pg = await ctx.new_page(); errs = watch(pg)
+    dialogs = []
+    pg.on('dialog', lambda d: (dialogs.append(d.type), asyncio.ensure_future(d.dismiss())))
+    await pg.goto(PAGE); await pg.wait_for_timeout(1200)
+    # die Wege, auf denen früher gern Browser-Dialoge sassen
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(300)
+    await pg.locator('[data-act=drop]').first.click(); await pg.click('#dlgok'); await pg.wait_for_timeout(150)
+    await pg.locator('[data-act=delnote]').first.click(); await pg.wait_for_timeout(150)
+    await pg.click('[data-act=reset]'); await pg.wait_for_timeout(200)
+    await pg.set_input_files('#file', {'name': 'alt.doc', 'mimeType': 'application/msword', 'buffer': b'\xd0\xcf\x11\xe0'}); await pg.wait_for_timeout(300)
+    check('alte .doc: Meldung im Werkzeug', '.docx' in (await pg.text_content('#msg') or ''))
+    await pg.set_input_files('#file', str(fx / 't.pdf')); await pg.wait_for_timeout(1200)
+    check('PDF-Import mit Bibliothek vom erlaubten CDN', 'Erster Absatz im PDF' in await pg.inner_text('#doc'))
+    await pg.click('[data-act=reset]'); await pg.wait_for_timeout(200)
+    if await pg.is_visible('#dlg'): await pg.click('#dlgok')
+    await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(150)
+    await pg.click('[data-act=addpart]'); await pg.locator('[data-act=delpart]').first.click(); await pg.wait_for_timeout(150)
+    if await pg.is_visible('#dlg'): await pg.click('#dlgno')
+    n = await pg.evaluate('window.__dlg')
+    check('keine Browser-Dialoge (alert, confirm, prompt)', n == 0 and not dialogs, f'{n} {dialogs}')
+    skripte = [h for t, h in fremd if t == 'script']
+    anfragen = [h for t, h in fremd if t in ('fetch', 'xhr', 'websocket', 'eventsource', 'other')]
+    check('Skripte nur von cdnjs, jsdelivr oder unpkg', not skripte, str(skripte))
+    check('keine Anfragen an fremde Server im Claude-Modus', not anfragen, str(anfragen))
+    check('gesperrte Schriften: Werkzeug läuft trotzdem ohne Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
 def http(path, data=None, headers=None):
     req = urllib.request.Request(f'http://localhost:{SRV_PORT}{path}', data=json.dumps(data).encode() if data else None, headers=headers or {}, method='POST' if data else 'GET')
     try:
@@ -258,6 +448,7 @@ async def main():
                 if os.environ.get('CHROME_PATH'): kw['executable_path'] = os.environ['CHROME_PATH']
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
+                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()
