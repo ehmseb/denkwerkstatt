@@ -48,7 +48,7 @@ const ENV = () => ({ APP_PASSWORD: PW, LLM_PROVIDER: 'compat', LLM_MODEL: 'model
   COMPAT_BASE_URL: MOCK(), COMPAT_API_KEY: KEY, RATE_LIMIT_PER_MIN: '1000', MAX_INPUT_CHARS: '2000', ALLOWED_ORIGINS: 'https://erlaubt.example' });
 
 before(async () => { await new Promise(r => mock.listen(0, '127.0.0.1', r)); srv = await start(ENV()); });
-after(() => { procs.forEach(p => p.kill()); mock.close(); });
+after(() => { procs.forEach(p => p.kill()); mock.closeAllConnections(); mock.close(); });
 
 /* ---------- Hilfen ---------- */
 function llm(s, body, headers) {
@@ -185,6 +185,56 @@ test('Schlüssel wird auch nicht halb verraten, wenn die Meldung gekürzt wird',
   try {
     const t = await (await llm(srv, Q)).text();
     assert.ok(!t.includes(KEY.slice(0, 10)), 'Teil des Schlüssels in der Antwort: ' + t.slice(-60));
+  } finally { upstream = null; }
+});
+
+/* ---------- Anbieter antwortet nicht ---------- */
+// Im Betrieb wartet der Server 180 s. Hier mit UPSTREAM_TIMEOUT_MS verkürzt, damit der Test schnell bleibt.
+let srvT;
+const startT = async () => srvT || (srvT = await start(Object.assign(ENV(), { UPSTREAM_TIMEOUT_MS: '400' })));
+const hang = (q, res, body) => { if (!String(body && JSON.stringify(body)).includes('schnell')) return; ok(res, '{"ok":true}'); };
+
+test('Anbieter schweigt: verständliche Meldung statt ewigem Warten', { timeout: 8000 }, async () => {
+  const s = await startT();
+  upstream = hang;
+  try {
+    const t0 = Date.now(), r = await llm(s, Q), t = await r.text();
+    assert.ok(Date.now() - t0 < 4000, 'zu lange gewartet: ' + (Date.now() - t0) + ' ms');
+    assert.equal(r.status, 504);
+    assert.match(JSON.parse(t).error, /nicht rechtzeitig geantwortet/);
+    assert.ok(!t.includes(KEY));
+  } finally { upstream = null; }
+});
+
+test('Anbieter beginnt zu antworten und bleibt dann hängen: ebenfalls Abbruch', { timeout: 8000 }, async () => {
+  const s = await startT();
+  upstream = (q, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"choices":[{"mess'); };
+  try {
+    const r = await llm(s, Q);
+    assert.equal(r.status, 504);
+    assert.match((await r.json()).error, /nicht rechtzeitig geantwortet/);
+  } finally { upstream = null; }
+});
+
+test('während eine Anfrage hängt, werden andere beantwortet', { timeout: 8000 }, async () => {
+  const s = await startT();
+  upstream = hang;
+  try {
+    const langsam = llm(s, Q);
+    await new Promise(r => setTimeout(r, 50));
+    const t0 = Date.now(), r = await llm(s, { system: 'Regeln', user: 'schnell bitte' });
+    assert.equal(r.status, 200);
+    assert.ok(Date.now() - t0 < 300, 'schnelle Anfrage musste warten');
+    assert.equal((await langsam).status, 504);
+  } finally { upstream = null; }
+});
+
+test('ohne UPSTREAM_TIMEOUT_MS wartet der Server länger als ein paar Sekunden', { timeout: 8000 }, async () => {
+  // Gute Modelle brauchen für lange Texte oft über eine Minute. Die Vorgabe darf nicht zu knapp sein.
+  upstream = hang;
+  try {
+    const r = await Promise.race([llm(srv, Q).then(r => r.status), new Promise(r => setTimeout(() => r('wartet noch'), 2500))]);
+    assert.equal(r, 'wartet noch');
   } finally { upstream = null; }
 });
 
