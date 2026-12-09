@@ -10,6 +10,7 @@ Prüft alle drei Verbindungsarten mit simulierten Antworten:
   F  Beschädigter oder alter Speicher im Browser
   G  Inhalt aus Modell, Datei und Speicher wird nie zu HTML
   H  Tauglich als Claude-Artefakt: nur erlaubte CDNs, keine Browser-Dialoge
+  I  Einbau in eine Website (GymiMate) über window.DENKWERKSTATT
 
 Vorbereitung (einmalig):
   cd tests && npm install
@@ -366,6 +367,112 @@ async def test_artefakt(browser, fx: Path):
     check('gesperrte Schriften: Werkzeug läuft trotzdem ohne Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
+# ---------- I  Einbau in eine Website (GymiMate) über window.DENKWERKSTATT ----------
+
+SITE = 'https://gymi.test'
+
+def gymi_answer(user):
+    d = json.loads(user.split('DATEN:\n\n', 1)[1])
+    if 'Landkarte' in user:
+        return {'abschnitte': [{'id': a['id'], 'titel': 'Titel ' + a['id'], 'linse': 'Linse ' + a['id']} for a in d['abschnitte']],
+                'anstoesse': [{'id': d['abschnitte'][0]['id'], 'art': 'Frage', 'text': 'Anstoss der Website', 'schritt': 'S'}]}
+    return {'anstoesse': [{'id': 'gesamt', 'art': 'Frage', 'text': 'Anstoss der Website', 'schritt': 'S'}]}
+
+async def gymi_page(browser, conf, store=None, status=200):
+    """Bettet public/index.html in eine Seite von gymi.test ein, mit window.DENKWERKSTATT = conf.
+    Gibt Seite, Liste der Anfragen an die Website und Skriptfehler zurück."""
+    html = (ROOT / 'public' / 'index.html').read_text(encoding='utf-8')
+    html = html.replace('<script>\n{', '<script>window.DENKWERKSTATT = ' + json.dumps(conf) + ';</script>\n<script>\n{', 1)
+    ctx = await browser.new_context(viewport={'width': 1280, 'height': 900})
+    calls = []
+    async def route(r):
+        u = urllib.parse.urlparse(r.request.url)
+        if r.request.url.startswith(SITE + '/denkwerkstatt'): return await r.fulfill(body=html, content_type='text/html')
+        if r.request.url.startswith(SITE):
+            body = r.request.post_data
+            calls.append({'path': u.path, 'headers': r.request.headers, 'body': json.loads(body) if body else None})
+            if u.path == '/api/denkwerkstatt' and status == 200:
+                return await r.fulfill(json={'text': json.dumps(gymi_answer(json.loads(body)['user']))})
+            return await r.fulfill(status=status if u.path == '/api/denkwerkstatt' else 404, json={'error': 'nicht angemeldet'})
+        await r.abort()
+    await ctx.route('**/*', route)
+    if store:
+        await ctx.add_init_script(''.join(f'localStorage.setItem({json.dumps(k)}, {json.dumps(v)});' for k, v in store.items()))
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(SITE + '/denkwerkstatt'); await pg.wait_for_timeout(800)
+    return ctx, pg, calls, errs
+
+async def test_einbau(browser):
+    print('I  Einbau in GymiMate (window.DENKWERKSTATT)')
+    # endpoint, headers, kontext: Die Website bestimmt Weg, Anmeldung und Modell, nicht der Browser
+    vorher = {'denkwerkstatt-ki': json.dumps({'conn': 'direct', 'sprov': 'anthropic', 'smodel': 'teures-modell'}), 'dw-key-server': 'altes-passwort'}
+    conf = {'endpoint': '/api/denkwerkstatt', 'headers': {'x-gymi-token': 'sitzung-123'}, 'kontext': 'Die Person ist SchülerIn der 3. Klasse.'}
+    ctx, pg, calls, errs = await gymi_page(browser, conf, store=vorher)
+    check('Anzeige: KI über die Website', 'über die Website' in await pg.text_content('#ai'))
+    await pg.click('#ai'); await pg.wait_for_timeout(200)
+    check('kein Einstellungsdialog im Einbau', not await pg.is_visible('#kidlg'))
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(500)
+    api = [c for c in calls if c['path'] == '/api/denkwerkstatt']
+    check('Landkarte über den Endpunkt der Website', len(api) == 1 and await pg.locator('.lens').count() >= 1, str([c['path'] for c in calls]))
+    if api:
+        h, b = api[0]['headers'], api[0]['body']
+        check('eigene Header der Website mitgeschickt', h.get('x-gymi-token') == 'sitzung-123')
+        check('kein altes Serverpasswort und keine Modellwahl aus dem Browser', 'x-app-password' not in h and 'provider' not in b and 'model' not in b, str(b.keys()))
+        check('Anfrage im vereinbarten Format {task, system, user, fast}', b.get('task') == 'karte' and isinstance(b.get('fast'), bool) and 'DATEN:' in b.get('user', ''))
+        check('kontext der Website im Systemprompt', 'SchülerIn der 3. Klasse' in b.get('system', '') and 'Lehrperson' not in b.get('system', ''))
+    check('keine anderen Anfragen an die Website (etwa /api/config)', all(c['path'] == '/api/denkwerkstatt' for c in calls), str([c['path'] for c in calls]))
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+    # Anmeldung abgelaufen: Meldung passt zum Einbau, statt auf nicht vorhandene Einstellungen zu verweisen
+    ctx, pg, calls, errs = await gymi_page(browser, conf, status=401)
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(500)
+    m = await pg.text_content('#msg') or ''
+    check('abgelaufene Anmeldung: verständliche Meldung ohne Verweis auf KI-Einstellungen', 'angemeld' in m and 'Einstellungen' not in m and not await pg.is_visible('#kidlg'), m)
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+    # stufe: fest vorgegeben, auch gegen einen gespeicherten anderen Stand
+    st = json.dumps({'v': 1, 'mode': 'schreiben', 'level': 'leicht'})
+    ctx, pg, calls, errs = await gymi_page(browser, dict(conf, stufe='stark'), store={'denkwerkstatt-v1': st})
+    check('stufe stark: Stufenwahl ausgeblendet', not await pg.is_visible('.seg[aria-label=Stufe]'))
+    check('stufe stark: keine Entwürfe und keine Varianten', await pg.locator('[data-act=draft]').count() == 0 and await pg.locator('[data-act=variants]').count() == 0)
+    await pg.locator('textarea.prose').nth(0).fill('Ein eigener Text mit genug Wörtern zum Prüfen.'); await pg.click('[data-act=review]'); await pg.wait_for_timeout(400)
+    api = [c for c in calls if c['path'] == '/api/denkwerkstatt']
+    check('stufe stark: Prompt verlangt sokratische Fragen', api and 'STUFE stark' in api[-1]['body']['system'])
+    await ctx.close()
+    ctx, pg, calls, errs = await gymi_page(browser, dict(conf, stufe='extrem'))
+    check('ungültige stufe wird ignoriert, Stufenwahl bleibt', await pg.is_visible('.seg[aria-label=Stufe]') and not errs)
+    await ctx.close()
+    # modi: nur ein Modus
+    for modus, gegen in (('lesen', 'schreiben'), ('schreiben', 'lesen')):
+        ctx, pg, calls, errs = await gymi_page(browser, dict(conf, modi=[modus]), store={'denkwerkstatt-v1': json.dumps({'v': 1, 'mode': gegen})})
+        sichtbar = await pg.locator('[data-act=map]').count() > 0 if modus == 'lesen' else await pg.locator('[data-act=review]').count() > 0
+        check(f'modi [{modus}]: nur dieser Modus, Moduswahl ausgeblendet', sichtbar and not await pg.is_visible('.seg[aria-label=Modus]') and not errs, '; '.join(errs))
+        await ctx.close()
+    ctx, pg, calls, errs = await gymi_page(browser, dict(conf, modi=['lesn']))
+    check('ungültiger Modus wird ignoriert, Moduswahl bleibt', await pg.is_visible('.seg[aria-label=Modus]') and await pg.locator('[data-act=map]').count() > 0 and not errs, '; '.join(errs))
+    await ctx.close()
+    # speicher: zwei Bausteine auf derselben Website stören sich nicht
+    a = {'speicher': 'baustein-a'}; b = {'speicher': 'baustein-b'}
+    ctx = await browser.new_context()
+    async def site(r):
+        if r.request.url.startswith(SITE + '/a') or r.request.url.startswith(SITE + '/b'):
+            c = a if r.request.url.startswith(SITE + '/a') else b
+            html = (ROOT / 'public' / 'index.html').read_text(encoding='utf-8').replace('<script>\n{', '<script>window.DENKWERKSTATT = ' + json.dumps(dict(conf, **c)) + ';</script>\n<script>\n{', 1)
+            return await r.fulfill(body=html, content_type='text/html')
+        await r.abort()
+    await ctx.route('**/*', site)
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(SITE + '/a'); await pg.wait_for_timeout(500)
+    await pg.fill('#purpose', 'Leseziel im Baustein A'); await pg.wait_for_timeout(600)
+    await pg.goto(SITE + '/b'); await pg.wait_for_timeout(500)
+    other = await pg.input_value('#purpose')
+    await pg.goto(SITE + '/a'); await pg.wait_for_timeout(500)
+    own = await pg.input_value('#purpose')
+    keys = await pg.evaluate('Object.keys(localStorage).sort()')
+    check('speicher: zwei Bausteine getrennt, keiner überschreibt den anderen', own == 'Leseziel im Baustein A' and other != own and 'denkwerkstatt-v1' not in keys, f'{other!r} {own!r} {keys}')
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
 def http(path, data=None, headers=None):
     req = urllib.request.Request(f'http://localhost:{SRV_PORT}{path}', data=json.dumps(data).encode() if data else None, headers=headers or {}, method='POST' if data else 'GET')
     try:
@@ -448,7 +555,7 @@ async def main():
                 if os.environ.get('CHROME_PATH'): kw['executable_path'] = os.environ['CHROME_PATH']
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
-                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx)
+                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()

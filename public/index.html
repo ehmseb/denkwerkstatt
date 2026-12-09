@@ -412,7 +412,11 @@ async function callLLM(system, user, o) {
     const body = { task: o.task, system, user, fast: !!o.fast };
     if (!c.endpoint && K.sprov) { body.provider = K.sprov; if (K.smodel) body.model = K.smodel; }
     try { return (await fetchJSON(url, { method: 'POST', headers: h, body: JSON.stringify(body) })).text || ''; }
-    catch (e) { if (e.status === 401) throw { code: 'no_cfg', message: 'Der Server verlangt ein Zugangspasswort. Trage es in den KI-Einstellungen ein.' }; throw e; }
+    catch (e) {
+      if (c.endpoint && (e.status === 401 || e.status === 403)) throw { message: 'Du bist auf der Website nicht mehr angemeldet. Melde dich neu an und versuche es dann nochmals.' };
+      if (e.status === 401) throw { code: 'no_cfg', message: 'Der Server verlangt ein Zugangspasswort. Trage es in den KI-Einstellungen ein.' };
+      throw e;
+    }
   }
   const p = K.provider, model = (o.fast && K.fast[p]) || K.model[p];
   if (!PROV[p] || !model || (!PROV[p].nokey && !getKey(p))) throw { code: 'no_cfg' };
@@ -719,7 +723,7 @@ let DL = null;
 function render() {
   const c = cfg();
   if (HINT[c.stufe]) { S.level = c.stufe; $('.seg[aria-label=Stufe]').hidden = true; }
-  if (Array.isArray(c.modi) && c.modi.length === 1) { S.mode = c.modi[0]; $('.seg[aria-label=Modus]').hidden = true; }
+  if (Array.isArray(c.modi) && c.modi.length === 1 && (c.modi[0] === 'lesen' || c.modi[0] === 'schreiben')) { S.mode = c.modi[0]; $('.seg[aria-label=Modus]').hidden = true; }
   document.querySelectorAll('[data-act=mode]').forEach(b => { if (b.closest('.seg')) b.setAttribute('aria-pressed', b.dataset.v === S.mode); });
   document.querySelectorAll('[data-act=level]').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === S.level));
   $('#levelhint').textContent = HINT[S.level];
