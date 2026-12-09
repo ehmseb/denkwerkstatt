@@ -34,6 +34,7 @@ const ORIGINS = (E.ALLOWED_ORIGINS || '').split(',').map(s => s.trim().replace(/
 const PER_MIN = Number(E.RATE_LIMIT_PER_MIN) || 20;
 const MAX_TOKENS = Number(E.MAX_OUTPUT_TOKENS) || 4000;
 const MAX_INPUT = Number(E.MAX_INPUT_CHARS) || 120000;
+const TIMEOUT = Number(E.UPSTREAM_TIMEOUT_MS) || 180000;
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.md': 'text/markdown; charset=utf-8' };
 
@@ -72,7 +73,7 @@ function readBody(req, limit) {
 }
 
 async function upstream(url, headers, body) {
-  const r = await fetch(url, { method: 'POST', headers: Object.assign({ 'content-type': 'application/json' }, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(180000) });
+  const r = await fetch(url, { method: 'POST', headers: Object.assign({ 'content-type': 'application/json' }, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT) });
   const t = await r.text();
   if (!r.ok) {
     let m = t; try { const j = JSON.parse(t); m = (j.error && (j.error.message || j.error)) || j.message || j.detail || t; } catch (_) {}
@@ -127,6 +128,7 @@ async function handleLLM(req, res) {
   } catch (e) {
     const m = scrub(e.message);
     console.error('[llm]', provider, model, e.status || '', m);
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') return send(res, 504, { error: 'Der Anbieter hat nicht rechtzeitig geantwortet (nach ' + Math.round(TIMEOUT / 1000) + ' Sekunden). Bitte nochmals versuchen, bei langen Texten eventuell abschnittsweise.' });
     send(res, 502, { error: 'Anbieter-Fehler' + (e.status ? ' ' + e.status : '') + ': ' + m });
   }
 }
