@@ -11,13 +11,14 @@ Prüft alle drei Verbindungsarten mit simulierten Antworten:
   G  Inhalt aus Modell, Datei und Speicher wird nie zu HTML
   H  Tauglich als Claude-Artefakt: nur erlaubte CDNs, keine Browser-Dialoge
   I  Einbau in eine Website (GymiMate) über window.DENKWERKSTATT
+  J  Import, Markierungen und Daten für die KI
 
 Vorbereitung (einmalig):
   cd tests && npm install
   pip install playwright python-docx && python -m playwright install chromium
 Start:  python tests/e2e.py      (Exit-Code 0 = alles grün)
 """
-import asyncio, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request, urllib.error
+import asyncio, json, os, re, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request, urllib.error
 from pathlib import Path
 from playwright.async_api import async_playwright
 
@@ -473,6 +474,106 @@ async def test_einbau(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
+# ---------- J  Import und Daten für die KI ----------
+
+def words_of(t):
+    return re.findall(r'\w+', t)   # Satzzeichen zählen nicht: aus «Kapitel 1» wird absichtlich «Kapitel 1: …»
+
+async def test_import_logik(browser):
+    print('J  Import und Daten für die KI')
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    split = lambda t: pg.evaluate('t => toSections(t)', t)
+    def lost(src, secs):   # Wörter der Quelle, die in keinem Abschnitt mehr vorkommen (Reihenfolge egal, Anzahl zählt)
+        out = {}
+        for s in secs:
+            for w in words_of(s['head'] + ' ' + s['text']): out[w] = out.get(w, 0) + 1
+        miss = []
+        for w in words_of(src):
+            if out.get(w, 0): out[w] -= 1
+            else: miss.append(w)
+        return miss
+    # Gliederung eines gewöhnlichen Texts mit Überschriften und Seitenzahlen
+    src = 'Kapitel 1\n\nEinleitung\n\nErster Absatz mit Inhalt, der etwas länger ist.\n\n12\n\nZweiter Absatz, ebenfalls mit Inhalt.\n\n2. Methoden\n\nDritter Absatz über die Methoden.'
+    secs = await split(src)
+    check('Import: Überschrift ohne Text wird mit der nächsten zusammengelegt', secs and secs[0]['head'] == 'Kapitel 1: Einleitung', str(secs[:1]))
+    check('Import: Seitenzahl allein fällt weg, sonst geht kein Wort verloren', lost(src, secs) == ['12'], str(lost(src, secs)))
+    check('Import: nummerierte Überschrift beginnt einen Abschnitt', any(s['head'] == '2. Methoden' for s in secs))
+    check('Import: Windows-Zeilenenden ergeben dieselbe Gliederung', await split(src.replace('\n', '\r\n')) == secs)
+    check('Import: leerer Text ergibt keine Abschnitte', await split('  \n\n \n') == [])
+    # sehr langer Text: höchstens 45 Abschnitte, eindeutige ids, kein Wort verloren
+    for name, src in (('ohne Überschriften', '\n\n'.join(f'Absatz {i} ' + 'Wort ' * 60 + 'Ende.' for i in range(400))),
+                      ('mit 120 Überschriften', '\n\n'.join(f'Teil {i}\n\nText zu Teil {i} mit einigen Wörtern.' for i in range(120)))):
+        secs = await split(src)
+        ids = [s['id'] for s in secs]
+        check(f'Import {name}: höchstens 45 Abschnitte, eindeutige ids, kein Wort verloren',
+              1 <= len(secs) <= 45 and len(set(ids)) == len(ids) and not lost(src, secs), f'{len(secs)} Abschnitte, fehlt: {lost(src, secs)[:5]}')
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+    # Markierungen: Sonderzeichen, über Absätze hinweg, überlappend, kurze Stellen
+    text = 'Erster Absatz endet hier.\n\nZweiter Absatz mit A & B < C und "Zitat".\n\nDas ist stark und klar.'
+    notes = [('n1', 'endet hier. Zweiter Absatz'), ('n2', 'A & B < C'), ('n3', 'stark und'), ('n4', 'ark'), ('n5', 'klar.'), ('n6', 'klar.')]
+    st = {'v': 1, 'mode': 'lesen', 'level': 'mittel', 'doc': {'title': 'T', 'sections': [{'id': 's1', 'head': 'H', 'text': text}]},
+          'notes': [{'id': i, 'sec': 's1', 'quote': q, 'text': ''} for i, q in notes]}
+    ctx = await new_ctx(browser, stub=True)
+    await ctx.add_init_script('localStorage.setItem("denkwerkstatt-v1", ' + json.dumps(json.dumps(st)) + ')')
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    paras = await pg.eval_on_selector_all('[data-sec=s1] .txt p', 'ps => ps.map(p => p.textContent)')
+    check('Markierungen verändern den Text nicht', paras == text.split('\n\n'), str(paras))
+    marks = await pg.eval_on_selector_all('[data-sec=s1] .txt mark', 'ms => ms.map(m => m.textContent)')
+    check('Markierung mit Sonderzeichen', 'A & B < C' in marks, str(marks))
+    check('Markierung über zwei Absätze', 'endet hier.' in marks and 'Zweiter Absatz' in marks, str(marks))
+    check('keine verschachtelten Markierungen', await pg.locator('mark mark').count() == 0)
+    # echter Weg: Auswahl mit der Maus über zwei Absätze, dann «Markieren»
+    await pg.click('[data-act=reset]'); await pg.click('#dlgok'); await pg.wait_for_timeout(200)
+    await pg.set_input_files('#file', {'name': 'z.txt', 'mimeType': 'text/plain', 'buffer': 'Ganz oben steht ein Satz.\n\nGanz unten steht noch einer.'.encode()}); await pg.wait_for_timeout(400)
+    await pg.evaluate("""() => { const ps = document.querySelectorAll('.txt p'); const r = document.createRange();
+      r.setStart(ps[0].firstChild, 10); r.setEnd(ps[1].firstChild, 10); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }""")
+    await pg.wait_for_timeout(400); await pg.click('[data-act=selmark]'); await pg.wait_for_timeout(300)
+    marks = await pg.eval_on_selector_all('.txt mark', 'ms => ms.map(m => m.textContent)')
+    check('Auswahl über zwei Absätze wird in beiden markiert', marks == ['steht ein Satz.', 'Ganz unten'], str(marks))
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+    # Denkanstösse in unsauberer Form: nichts geht verloren, nichts stürzt ab
+    ans = ("(() => { const d = JSON.parse(prompt.match(/DATEN:\\n\\n([\\s\\S]*)$/)[1]);"
+           " return JSON.stringify({ abschnitte: [{ id: 'gibtsnicht', titel: 'X' }, null, { id: d.abschnitte[0].id, titel: 42, linse: null }],"
+           " anstoesse: [{ id: 'gibtsnicht', art: 'Frage', text: 'Anstoss ohne passende Stelle' }, { id: d.abschnitte[1].id, text: '' },"
+           " { id: d.abschnitte[1].id, art: 7, text: 12345 }, null, 'nur Text', { id: d.abschnitte[2].id, art: 'Frage' }] }); })()")
+    ctx = await new_ctx(browser); await ctx.add_init_script(claude_stub(ans))
+    pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(500)
+    check('Anstoss mit unbekannter Stelle landet unter «Zum Ganzen»', 'Anstoss ohne passende Stelle' in await pg.text_content('#globalprov'))
+    check('Anstoss mit Zahl statt Text wird als Text gezeigt', '12345' in await pg.text_content('[data-margin=s2]'))
+    check('Anstösse ohne Text werden weggelassen', await pg.locator('.note.prov:not(.done)').count() == 2, str(await pg.locator('.note.prov:not(.done)').count()))
+    check('Titel als Zahl wird als Text gezeigt', '42' in await pg.inner_text('#sec-s1 h3'))
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+    # Langes Dokument: gekürzt auf unter 60 000 Zeichen, jeder Abschnitt bleibt dabei, Hinweis an die Person
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    lang = '\n\n'.join(f'Abschnitt {i}. ' + ('Ein langer Satz mit vielen Wörtern. ' * 70) for i in range(40))
+    await pg.set_input_files('#file', {'name': 'lang.txt', 'mimeType': 'text/plain', 'buffer': lang.encode()}); await pg.wait_for_timeout(600)
+    n = await pg.locator('.sec[data-sec]').count()
+    await pg.fill('#purpose', 'Ich will den langen Text verstehen'); await pg.click('[data-act=map]'); await pg.wait_for_timeout(600)
+    d = await pg.evaluate("JSON.parse(window.__calls.at(-1).match(/DATEN:\\n\\n([\\s\\S]*)$/)[1])")
+    total = sum(len(a['text']) for a in d['abschnitte'])
+    check('langes Dokument: rund 60 000 Zeichen an die KI, höchstens 1 % mehr', total <= 60600, str(total))
+    check('langes Dokument: jeder Abschnitt ist dabei, mit Kürzungszeichen', len(d['abschnitte']) == n and all(a['text'].endswith('[…]') for a in d['abschnitte']), f'{len(d["abschnitte"])} von {n}')
+    check('langes Dokument: Hinweis, dass die KI nur den Anfang sah', 'nur den Anfang' in (await pg.text_content('#msg') or ''))
+    await pg.click('[data-act=reset]'); await pg.click('#dlgok'); await pg.wait_for_timeout(200)
+    kurz = 'Kurzer Text.\n\nNoch ein Absatz mit Inhalt.'
+    await pg.set_input_files('#file', {'name': 'kurz.txt', 'mimeType': 'text/plain', 'buffer': kurz.encode()}); await pg.wait_for_timeout(400)
+    await pg.fill('#purpose', 'Ich will den kurzen Text verstehen'); await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
+    d = await pg.evaluate("JSON.parse(window.__calls.at(-1).match(/DATEN:\\n\\n([\\s\\S]*)$/)[1])")
+    check('kurzes Dokument: vollständig an die KI', '\n\n'.join(a['text'] for a in d['abschnitte']) == kurz)
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
 def http(path, data=None, headers=None):
     req = urllib.request.Request(f'http://localhost:{SRV_PORT}{path}', data=json.dumps(data).encode() if data else None, headers=headers or {}, method='POST' if data else 'GET')
     try:
@@ -555,7 +656,7 @@ async def main():
                 if os.environ.get('CHROME_PATH'): kw['executable_path'] = os.environ['CHROME_PATH']
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
-                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser)
+                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_import_logik(browser)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()
