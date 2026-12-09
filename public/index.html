@@ -658,12 +658,23 @@ function card(p) {
 function noteCard(n) {
   return `<div class="note mine"><span class="tag">Meine Notiz</span>${n.quote ? `<blockquote>${esc(n.quote)}</blockquote>` : ''}${n.text ? `<p>${esc(n.text)}</p>` : ''}<div class="acts"><button class="mini" data-act="editnote" data-id="${esc(n.id)}">Bearbeiten</button><button class="mini" data-act="delnote" data-id="${esc(n.id)}">Löschen</button></div></div>`;
 }
+/* Markierte Stellen im reinen Text suchen, nicht im HTML: So trifft eine kurze Stelle nie ein Tag.
+   Absätze werden mit einem Leerzeichen verbunden, wie in einer Auswahl über zwei Absätze. Überlappende Stellen werden übersprungen. */
 function markup(sec) {
-  const qs = S.notes.filter(n => n.sec === sec.id && n.quote).map(n => esc(n.quote));
-  return sec.text.split(/\n\n+/).map(p => {
-    let h = esc(p);
-    for (const q of qs) { const i = h.indexOf(q); if (i >= 0) h = h.slice(0, i) + '<mark>' + q + '</mark>' + h.slice(i + q.length); }
-    return '<p>' + h + '</p>';
+  const paras = sec.text.split(/\n\n+/), starts = []; let all = '';
+  paras.forEach((p, i) => { if (i) all += ' '; starts.push(all.length); all += p; });
+  const ranges = [];
+  S.notes.forEach(n => {
+    if (n.sec !== sec.id || !n.quote) return;
+    const q = String(n.quote); let i = all.indexOf(q);
+    while (i >= 0 && ranges.some(r => i < r[1] && i + q.length > r[0])) i = all.indexOf(q, i + 1);
+    if (i >= 0) ranges.push([i, i + q.length]);
+  });
+  ranges.sort((a, b) => a[0] - b[0]);
+  return paras.map((p, k) => {
+    const a = starts[k], b = a + p.length; let h = '', pos = a;
+    ranges.forEach(r => { if (r[1] <= a || r[0] >= b) return; const x = Math.max(r[0], a), y = Math.min(r[1], b); h += esc(all.slice(pos, x)) + '<mark>' + esc(all.slice(x, y)) + '</mark>'; pos = y; });
+    return '<p>' + h + esc(all.slice(pos, b)) + '</p>';
   }).join('');
 }
 function globalProv(mode) {
