@@ -41,7 +41,6 @@ a,button,input,select,textarea{transition:background-color 150ms ease,border-col
 .levelhint{margin:0;padding:8px max(2vw,16px);font-size:13px;color:var(--muted);border-bottom:1px solid var(--line)}
 .btn{display:inline-flex;align-items:center;justify-content:center;background:var(--brand);color:#fff;border:1px solid var(--brand);border-radius:6px;min-height:40px;padding:0 14px;font-weight:500;font-size:14px;cursor:pointer;text-align:center}
 .btn:hover{background:var(--brand-dark);border-color:var(--brand-dark)}
-label.btn{margin:0;font-weight:500}
 .btn.ghost{background:var(--surface);color:var(--ink);border-color:var(--line)}
 .btn.ghost:hover{background:var(--hover);border-color:var(--muted)}
 .btn:disabled,.mini:disabled{opacity:.5;cursor:default}
@@ -145,7 +144,7 @@ legend{font-size:14px;font-weight:500;padding:0;margin-bottom:2px}
   <div class="seg tabs" role="group" aria-label="Modus"><button data-act="mode" data-v="lesen">Lesen</button><button data-act="mode" data-v="schreiben">Schreiben</button></div>
   <div class="seg" role="group" aria-label="Stufe"><button data-act="level" data-v="leicht">leicht</button><button data-act="level" data-v="mittel">mittel</button><button data-act="level" data-v="stark">stark</button></div>
   <div class="tools">
-    <label class="btn ghost" for="file">Datei öffnen</label>
+    <button class="btn ghost" data-act="openfile">Datei öffnen</button>
     <input type="file" id="file" hidden accept=".pdf,.docx,.doc,.txt,.md,.markdown,text/plain,application/pdf">
     <button class="btn ghost" data-act="paste">Text einfügen</button>
     <button class="btn ghost" data-act="projects" id="pjbtn">Projekte</button>
@@ -725,7 +724,7 @@ function readHTML() {
       <div class="row"><button class="btn" data-act="compare">Mit dem Text abgleichen</button><button class="btn ghost" data-act="mode" data-v="schreiben">Weiter zum Schreiben</button></div>${stats('lesen')}</div>
       <div class="margin" data-margin="fazit">${marginFazit()}</div></section></div>`
     : `<div class="doc"><div class="empty" id="drop"><h2>Was willst du lesen?</h2><p>Öffne eine PDF-, Word-, Text- oder Markdown-Datei, ziehe sie hierher oder füge Text ein. Die Datei wird in deinem Browser gelesen. An die KI gehen nur die Textabschnitte, und erst wenn du eine Funktion auslöst.</p>
-      <div class="row"><label class="btn" for="file">Datei öffnen</label><button class="btn ghost" data-act="paste">Text einfügen</button></div>
+      <div class="row"><button class="btn" data-act="openfile">Datei öffnen</button><button class="btn ghost" data-act="paste">Text einfügen</button></div>
       <p class="meta">Gescannte PDFs ohne Textebene und alte .doc-Dateien gehen nicht. Speichere solche Dateien als .docx oder als PDF mit Text.</p></div></div>`;
   return `<div class="wrap">${side}${doc}</div>`;
 }
@@ -997,6 +996,7 @@ const H = {
   settings() { openSettings(); },
   mode(b) { S.mode = b.dataset.v; save(); render(); window.scrollTo(0, 0); },
   level(b) { S.level = b.dataset.v; save(); render(); },
+  openfile() { $('#file').click(); },
   async paste() {
     const v = await dialog({ title: 'Text einfügen', text: 'Füge den Text ein, den du lesen willst.', input: true, big: true, ok: 'Laden' });
     if (v) { try { loadText('Eingefügter Text', v); } catch (e) { showErr(e); } }
