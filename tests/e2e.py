@@ -729,12 +729,13 @@ async def test_didaktik(browser):
 KEY = 'sk-test-SCHLUESSEL-0123456789abcdef'
 
 async def direct_ctx(browser, state):
-    """Direktmodus mit OpenAI; der Anbieter wird im Browser abgefangen. state['mode']: ok, fehler, weg, echo."""
+    """Direktmodus mit OpenAI; der Anbieter wird im Browser abgefangen. state['mode']: ok, fehler, weg, echo, still."""
     ctx = await new_ctx(browser)
     async def provider(r):
         state.setdefault('seen', []).append((r.request.url, dict(r.request.headers)))
         m = state.get('mode', 'ok')
         if m == 'weg': return await r.abort()
+        if m == 'still': return  # Anfrage bleibt offen, der Anbieter schweigt
         if m == 'fehler': return await r.fulfill(status=500, content_type='application/json', body='{"error":{"message":"Der Dienst ist überlastet."}}')
         if m == 'echo': return await r.fulfill(status=401, content_type='application/json', body=json.dumps({'error': {'message': 'Incorrect API key provided: ' + KEY + '. Prüfe deinen Schlüssel.'}}))
         if r.request.url.endswith('/models'): return await r.fulfill(content_type='application/json', body='{"data":[{"id":"m"}]}')
@@ -869,15 +870,40 @@ async def test_tastatur(browser):
             erreicht = True; break
     check('«Datei öffnen» ist mit Tab erreichbar', erreicht)
     if erreicht:
-        try:
-            async with pg.expect_file_chooser(timeout=2000) as fc:
-                await pg.keyboard.press('Enter')
-            await (await fc.value).set_files({'name': 'tast.txt', 'mimeType': 'text/plain', 'buffer': 'Mit der Tastatur geöffnet.\n\nZweiter Absatz.'.encode()})
+        # Listener früh anmelden: expect_file_chooser schaltet das Abfangen erst beim Warten ein und verpasst die Auswahl manchmal
+        wahl = []; pg.on('filechooser', lambda f: wahl.append(f)); await pg.wait_for_timeout(100)
+        await pg.keyboard.press('Enter')
+        for _ in range(30):
+            if wahl: break
+            await pg.wait_for_timeout(100)
+        if wahl:
+            await wahl[0].set_files({'name': 'tast.txt', 'mimeType': 'text/plain', 'buffer': 'Mit der Tastatur geöffnet.\n\nZweiter Absatz.'.encode()})
             await pg.wait_for_timeout(400)
-            check('«Datei öffnen» mit Enter öffnet die Dateiauswahl', 'Mit der Tastatur geöffnet.' in await pg.inner_text('#app'))
-        except Exception as e:
-            check('«Datei öffnen» mit Enter öffnet die Dateiauswahl', False, str(e)[:80])
+        check('«Datei öffnen» mit Enter öffnet die Dateiauswahl', bool(wahl) and 'Mit der Tastatur geöffnet.' in await pg.inner_text('#app'))
 
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+async def test_zeitlimit(browser):
+    print('P  Anbieter schweigt (Zeitlimit im Browser)')
+    state = {}
+    ctx = await direct_ctx(browser, state); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.clock.install()
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await set_key(pg, False)
+    await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(200)
+    text = await pg.input_value('#tx-pw1'); b = pg.locator('[data-act=review]')
+    state['mode'] = 'still'
+    await b.click(); await pg.wait_for_timeout(200)
+    await pg.clock.fast_forward('02:00')  # gute Modelle brauchen für lange Texte oft über eine Minute
+    await pg.wait_for_timeout(200)
+    check('nach 2 Minuten wird noch gewartet', not await b.is_enabled() and 'nicht rechtzeitig' not in (await pg.text_content('#msg') or ''))
+    await pg.clock.fast_forward('01:30'); await pg.wait_for_timeout(300)
+    check('nach 3½ Minuten: verständliche Meldung', 'nicht rechtzeitig geantwortet' in (await pg.text_content('#msg') or ''), await pg.text_content('#msg'))
+    check('Knopf wieder bereit, eigener Text unverändert', await b.is_enabled() and (await b.text_content()) == 'Text prüfen' and await pg.input_value('#tx-pw1') == text)
+    state['mode'] = 'ok'
+    await b.click(); await pg.wait_for_timeout(400)
+    check('der nächste Versuch klappt', 'Denkanstösse stehen am Rand' in (await pg.text_content('#msg') or ''))
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
@@ -964,7 +990,7 @@ async def main():
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
                 await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_projects(browser); await test_long(browser)
-                await test_import_logik(browser); await test_didaktik(browser); await test_fehler_schluessel(browser); await test_tastatur(browser)
+                await test_import_logik(browser); await test_didaktik(browser); await test_fehler_schluessel(browser); await test_tastatur(browser); await test_zeitlimit(browser)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()
