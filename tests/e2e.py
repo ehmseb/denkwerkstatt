@@ -11,7 +11,8 @@ Prüft alle drei Verbindungsarten mit simulierten Antworten:
   G  Inhalt aus Modell, Datei und Speicher wird nie zu HTML
   H  Tauglich als Claude-Artefakt: nur erlaubte CDNs, keine Browser-Dialoge
   I  Einbau in eine Website (GymiMate) über window.DENKWERKSTATT
-  J  Import, Markierungen und Daten für die KI
+  J  Projekte: anlegen, wechseln, umbenennen, löschen, Übernahme alter Daten
+  K  Import, Markierungen und Daten für die KI
 
 Vorbereitung (einmalig):
   cd tests && npm install
@@ -179,6 +180,47 @@ async def test_touch(browser):
     await pg.locator('[data-act=selnote]').dispatch_event('pointerdown'); await pg.evaluate('getSelection().removeAllRanges()')
     await pg.tap('[data-act=selnote]'); await pg.fill('#dlgta', 'Notiz vom Handy'); await pg.tap('#dlgok'); await pg.wait_for_timeout(300)
     check('Notiz per Tippen', 'Notiz vom Handy' in await pg.inner_text('#app'))
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+async def pj_names(pg):
+    if not await pg.is_visible('#pjdlg'): await pg.click('#pjbtn'); await pg.wait_for_timeout(200)
+    names = await pg.locator('#pjlist .nm b').all_text_contents()
+    return names
+
+async def test_projects(browser):
+    print('J  Projekte')
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    # Übernahme eines früheren Einzelzustands
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await pg.evaluate("""()=>{localStorage.clear();const s={v:1,mode:'lesen',level:'mittel',sample:false,doc:{title:'Alter Text',sections:[{id:'s1',head:'',text:'Ein alter Absatz.'}]},purpose:'',lens:'',map:{},notes:[],prov:[],cmp:null,kern:'',auto:false,focusPart:'',w:{titel:'',ziel:'',publikum:'',kern:'',parts:[{id:'p1',h:'',stich:'',text:''}],aiw:0,refl:''},variants:{}};localStorage.setItem('denkwerkstatt-v1',JSON.stringify(s));}""")
+    await pg.reload(); await pg.wait_for_timeout(800)
+    check('früherer Zustand wird erstes Projekt', 'Alter Text' in await pg.inner_text('#app') and await pg.evaluate("localStorage.getItem('denkwerkstatt-v1')") is None)
+    check('Projektliste zeigt es', await pj_names(pg) == ['Alter Text'])
+    await pg.click('#pjdlg [data-act=pjnew]'); await pg.wait_for_timeout(300)
+    check('neues Projekt ist leer', await pg.is_visible('#drop') and not await pg.is_visible('#pjdlg'))
+    await pg.click('.tools [data-act=paste]'); await pg.fill('#dlgta', 'Zweiter Text, erster Absatz.\n\nZweiter Absatz.'); await pg.click('#dlgok'); await pg.wait_for_timeout(400)
+    await pg.fill('#purpose', 'Ziel im zweiten Projekt'); await pg.wait_for_timeout(500)
+    check('zwei Projekte, das offene zuerst', await pj_names(pg) == ['Eingefügter Text', 'Alter Text'])
+    await pg.click('#pjlist [data-act=pjopen]'); await pg.wait_for_timeout(300)
+    check('Wechsel öffnet das andere Projekt', 'Ein alter Absatz' in await pg.inner_text('#app') and await pg.input_value('#purpose') == '')
+    await pg.click('#pjbtn'); await pg.locator('#pjlist li').first.locator('[data-act=pjren]').click()
+    await pg.fill('#dlgta', 'Mein <b>Projekt</b>'); await pg.click('#dlgok'); await pg.wait_for_timeout(200)
+    check('Umbenennen über eigenen Dialog', (await pg.locator('#pjlist .nm b').first.text_content()) == 'Mein <b>Projekt</b>')
+    await pg.click('#pjclose')
+    await pg.reload(); await pg.wait_for_timeout(800)
+    check('nach Neuladen bleiben Projekte und Name', await pj_names(pg) == ['Mein <b>Projekt</b>', 'Eingefügter Text'])
+    await pg.click('#pjlist [data-act=pjopen]'); await pg.wait_for_timeout(300)
+    check('Zustand pro Projekt gespeichert', await pg.input_value('#purpose') == 'Ziel im zweiten Projekt')
+    await pg.click('#pjbtn'); await pg.locator('#pjlist li').first.locator('[data-act=pjdel]').click()
+    check('Löschen fragt im eigenen Dialog', await pg.is_visible('#dlg') and 'lässt sich nicht' in await pg.text_content('#dlgp'))
+    await pg.click('#dlgok'); await pg.wait_for_timeout(300)
+    keys = await pg.evaluate("Object.keys(localStorage).filter(k=>k.startsWith('denkwerkstatt-v1-p-')).length")
+    check('Löschen des offenen Projekts wechselt zum verbleibenden', await pj_names(pg) == ['Mein <b>Projekt</b>'] and keys == 1 and 'Ein alter Absatz' in await pg.inner_text('#app'))
+    await pg.locator('#pjlist [data-act=pjdel]').click(); await pg.click('#dlgok'); await pg.wait_for_timeout(300)
+    check('letztes Projekt löschen hinterlässt ein leeres', await pj_names(pg) == ['Ohne Titel'] and await pg.is_visible('#drop'))
+    await pg.set_viewport_size({'width': 390, 'height': 844})
+    check('Projektdialog ohne seitliches Scrollen bei 390px', await pg.evaluate("document.querySelector('#pjdlg').scrollWidth <= document.querySelector('#pjdlg').clientWidth"))
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
@@ -354,8 +396,11 @@ async def test_artefakt(browser, fx: Path):
     check('alte .doc: Meldung im Werkzeug', '.docx' in (await pg.text_content('#msg') or ''))
     await pg.set_input_files('#file', str(fx / 't.pdf')); await pg.wait_for_timeout(1200)
     check('PDF-Import mit Bibliothek vom erlaubten CDN', 'Erster Absatz im PDF' in await pg.inner_text('#doc'))
-    await pg.click('[data-act=reset]'); await pg.wait_for_timeout(200)
-    if await pg.is_visible('#dlg'): await pg.click('#dlgok')
+    # «Neu beginnen» gibt es nur noch beim Beispielinhalt; sonst führen Projekte über eigene Dialoge
+    await pg.click('#pjbtn'); await pg.locator('#pjlist [data-act=pjdel]').first.click(); await pg.wait_for_timeout(150)
+    if await pg.is_visible('#dlg'): await pg.click('#dlgno')
+    await pg.locator('#pjlist [data-act=pjren]').first.click(); await pg.click('#dlgno')
+    await pg.click('#pjdlg [data-act=pjnew]'); await pg.wait_for_timeout(200)
     await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(150)
     await pg.click('[data-act=addpart]'); await pg.locator('[data-act=delpart]').first.click(); await pg.wait_for_timeout(150)
     if await pg.is_visible('#dlg'): await pg.click('#dlgno')
@@ -474,13 +519,13 @@ async def test_einbau(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
-# ---------- J  Import und Daten für die KI ----------
+# ---------- K  Import und Daten für die KI ----------
 
 def words_of(t):
     return re.findall(r'\w+', t)   # Satzzeichen zählen nicht: aus «Kapitel 1» wird absichtlich «Kapitel 1: …»
 
 async def test_import_logik(browser):
-    print('J  Import und Daten für die KI')
+    print('K  Import und Daten für die KI')
     ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
     await pg.goto(PAGE); await pg.wait_for_timeout(800)
     split = lambda t: pg.evaluate('t => toSections(t)', t)
@@ -527,7 +572,6 @@ async def test_import_logik(browser):
     check('Markierung über zwei Absätze', 'endet hier.' in marks and 'Zweiter Absatz' in marks, str(marks))
     check('keine verschachtelten Markierungen', await pg.locator('mark mark').count() == 0)
     # echter Weg: Auswahl mit der Maus über zwei Absätze, dann «Markieren»
-    await pg.click('[data-act=reset]'); await pg.click('#dlgok'); await pg.wait_for_timeout(200)
     await pg.set_input_files('#file', {'name': 'z.txt', 'mimeType': 'text/plain', 'buffer': 'Ganz oben steht ein Satz.\n\nGanz unten steht noch einer.'.encode()}); await pg.wait_for_timeout(400)
     await pg.evaluate("""() => { const ps = document.querySelectorAll('.txt p'); const r = document.createRange();
       r.setStart(ps[0].firstChild, 10); r.setEnd(ps[1].firstChild, 10); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }""")
@@ -565,7 +609,6 @@ async def test_import_logik(browser):
     check('langes Dokument: rund 60 000 Zeichen an die KI, höchstens 1 % mehr', total <= 60600, str(total))
     check('langes Dokument: jeder Abschnitt ist dabei, mit Kürzungszeichen', len(d['abschnitte']) == n and all(a['text'].endswith('[…]') for a in d['abschnitte']), f'{len(d["abschnitte"])} von {n}')
     check('langes Dokument: Hinweis, dass die KI nur den Anfang sah', 'nur den Anfang' in (await pg.text_content('#msg') or ''))
-    await pg.click('[data-act=reset]'); await pg.click('#dlgok'); await pg.wait_for_timeout(200)
     kurz = 'Kurzer Text.\n\nNoch ein Absatz mit Inhalt.'
     await pg.set_input_files('#file', {'name': 'kurz.txt', 'mimeType': 'text/plain', 'buffer': kurz.encode()}); await pg.wait_for_timeout(400)
     await pg.fill('#purpose', 'Ich will den kurzen Text verstehen'); await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
@@ -656,7 +699,8 @@ async def main():
                 if os.environ.get('CHROME_PATH'): kw['executable_path'] = os.environ['CHROME_PATH']
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
-                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_import_logik(browser)
+                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_projects(browser)
+                await test_import_logik(browser)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()
