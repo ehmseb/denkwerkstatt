@@ -12,7 +12,8 @@ Prüft alle drei Verbindungsarten mit simulierten Antworten:
   H  Tauglich als Claude-Artefakt: nur erlaubte CDNs, keine Browser-Dialoge
   I  Einbau in eine Website (GymiMate) über window.DENKWERKSTATT
   J  Projekte: anlegen, wechseln, umbenennen, löschen, Übernahme alter Daten
-  K  Import, Markierungen und Daten für die KI
+  K  Lange Dokumente: Landkarte in Teilen, Abgleich mit Vorrang für Notizen
+  L  Import, Markierungen und Daten für die KI
 
 Vorbereitung (einmalig):
   cd tests && npm install
@@ -41,6 +42,7 @@ window.claude = { use: async (n) => {
   if (n !== 'sample') return null;
   return async (prompt) => {
     window.__calls.push(prompt);
+    if (window.__failAt && prompt.includes('Landkarte') && window.__calls.filter(c => c.includes('Landkarte')).length === window.__failAt) throw new Error('Simulierter Abbruch');
     const d = JSON.parse(prompt.match(/DATEN:\n\n([\s\S]*)$/)[1]); let r;
     if (prompt.includes('Landkarte')) r = { abschnitte: d.abschnitte.map(a => ({ id: a.id, titel: 'Titel ' + a.id, linse: 'Linse für ' + a.id })), anstoesse: [{ id: d.abschnitte[0].id, art: 'Frage', text: 'Was meinst du <b>dazu</b>?', schritt: 'Notiere es.' }, { id: 'xx', art: 'Spannung', text: 'Global', schritt: '' }] };
     else if (prompt.includes('Kernpunkte formuliert')) r = { getroffen: ['Punkt A'], luecken: [{ id: (d.abschnitte[1] || d.abschnitte[0]).id, text: 'Lücke hier', schritt: 'Lies nach' }], lesarten: [], frage: 'Wie sicher bist du?' };
@@ -180,6 +182,50 @@ async def test_touch(browser):
     await pg.locator('[data-act=selnote]').dispatch_event('pointerdown'); await pg.evaluate('getSelection().removeAllRanges()')
     await pg.tap('[data-act=selnote]'); await pg.fill('#dlgta', 'Notiz vom Handy'); await pg.tap('#dlgok'); await pg.wait_for_timeout(300)
     check('Notiz per Tippen', 'Notiz vom Handy' in await pg.inner_text('#app'))
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+def long_text():
+    words = 'Zelle Membran Enzym Substrat Energie Molekül Reaktion Diffusion Gradient Protein'.split()
+    out = []
+    for k in range(12):
+        out.append(f'# Kapitel {k + 1}')
+        for j in range(6):
+            out.append(f'Absatz {k + 1}.{j + 1}: ' + ' '.join(words[(i + j + k) % 10] for i in range(300)) + '.')
+    return '\n\n'.join(out)
+
+async def test_long(browser):
+    print('K  Lange Dokumente')
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    text = long_text()
+    await pg.click('.tools [data-act=paste]'); await pg.fill('#dlgta', text); await pg.click('#dlgok'); await pg.wait_for_timeout(600)
+    n = await pg.locator('.sec[data-sec]').count()
+    await pg.fill('#purpose', 'Ich will den Aufbau verstehen'); await pg.evaluate('window.__calls = []')
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(1200)
+    calls = await pg.evaluate("window.__calls.filter(c => c.includes('Landkarte'))")
+    check('Landkarte in mehreren Teilen', len(calls) >= 3, f'{len(calls)} Teile, {len(text)} Zeichen')
+    check('jeder Teil unter 45 000 Zeichen', all(len(c) < 45000 for c in calls), str([len(c) for c in calls]))
+    check('nichts gekürzt', not any('[…]' in c for c in calls))
+    check('jeder Teil kennt seine Stelle im Ganzen', all('"teil":' in c and '"gliederung":' in c for c in calls))
+    check('alle Abschnitte haben eine Linse', await pg.locator('.lens').count() == n, f'{await pg.locator(".lens").count()} von {n}')
+    check('Meldung nennt die Teile', 'Teilen erstellt' in await pg.text_content('#msg'))
+    # Abgleich: Abschnitt mit Notiz vollständig, übrige gekürzt
+    sec = await pg.locator('.sec[data-sec]').nth(5).get_attribute('data-sec')
+    full = await pg.evaluate(f"document.querySelector('[data-sec={sec}] .txt').innerText.replace(/\\s+/g, ' ').trim()")
+    await pg.locator(f'[data-margin={sec}] [data-act=addnote]').click(); await pg.fill('#dlgta', 'wichtig'); await pg.click('#dlgok'); await pg.wait_for_timeout(200)
+    await pg.fill('#kern', ' '.join(['wort'] * 30)); await pg.evaluate('window.__calls = []')
+    await pg.click('[data-act=compare]'); await pg.wait_for_timeout(600)
+    c = (await pg.evaluate('window.__calls'))[0]
+    d = json.loads(c.split('DATEN:\n\n', 1)[1])
+    mine = next(x for x in d['abschnitte'] if x['id'] == sec)
+    check('Abgleich: Abschnitt mit Notiz vollständig', not mine['text'].endswith('[…]') and len(c) < 75000, f'{len(c)} Zeichen')
+    check('Abgleich meldet die Kürzung', 'gekürzt' in await pg.text_content('#msg'))
+    # Ein Teil schlägt fehl: Teilergebnis bleibt, Meldung sagt es
+    await pg.evaluate('window.__calls = []; window.__failAt = 2')
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(1000)
+    check('Abbruch in Teil 2 wird gemeldet', 'unvollständig' in await pg.text_content('#msg'), await pg.text_content('#msg'))
+    check('Landkarte bleibt nach Abbruch sichtbar', await pg.locator('.lens').count() > 0)
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
@@ -519,13 +565,13 @@ async def test_einbau(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
-# ---------- K  Import und Daten für die KI ----------
+# ---------- L  Import und Daten für die KI ----------
 
 def words_of(t):
     return re.findall(r'\w+', t)   # Satzzeichen zählen nicht: aus «Kapitel 1» wird absichtlich «Kapitel 1: …»
 
 async def test_import_logik(browser):
-    print('K  Import und Daten für die KI')
+    print('L  Import und Daten für die KI')
     ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
     await pg.goto(PAGE); await pg.wait_for_timeout(800)
     split = lambda t: pg.evaluate('t => toSections(t)', t)
@@ -597,18 +643,15 @@ async def test_import_logik(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
-    # Langes Dokument: gekürzt auf unter 60 000 Zeichen, jeder Abschnitt bleibt dabei, Hinweis an die Person
+    # Langes Dokument im Abgleich: gekürzt wird nur Text, kein Abschnitt fällt weg (Landkarte in Teilen prüft Teil K)
     ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
     await pg.goto(PAGE); await pg.wait_for_timeout(800)
     lang = '\n\n'.join(f'Abschnitt {i}. ' + ('Ein langer Satz mit vielen Wörtern. ' * 70) for i in range(40))
     await pg.set_input_files('#file', {'name': 'lang.txt', 'mimeType': 'text/plain', 'buffer': lang.encode()}); await pg.wait_for_timeout(600)
     n = await pg.locator('.sec[data-sec]').count()
-    await pg.fill('#purpose', 'Ich will den langen Text verstehen'); await pg.click('[data-act=map]'); await pg.wait_for_timeout(600)
+    await pg.fill('#kern', ' '.join(['wort'] * 30)); await pg.click('[data-act=compare]'); await pg.wait_for_timeout(600)
     d = await pg.evaluate("JSON.parse(window.__calls.at(-1).match(/DATEN:\\n\\n([\\s\\S]*)$/)[1])")
-    total = sum(len(a['text']) for a in d['abschnitte'])
-    check('langes Dokument: rund 60 000 Zeichen an die KI, höchstens 1 % mehr', total <= 60600, str(total))
-    check('langes Dokument: jeder Abschnitt ist dabei, mit Kürzungszeichen', len(d['abschnitte']) == n and all(a['text'].endswith('[…]') for a in d['abschnitte']), f'{len(d["abschnitte"])} von {n}')
-    check('langes Dokument: Hinweis, dass die KI nur den Anfang sah', 'nur den Anfang' in (await pg.text_content('#msg') or ''))
+    check('langes Dokument im Abgleich: jeder Abschnitt ist dabei', len(d['abschnitte']) == n, f'{len(d["abschnitte"])} von {n}')
     kurz = 'Kurzer Text.\n\nNoch ein Absatz mit Inhalt.'
     await pg.set_input_files('#file', {'name': 'kurz.txt', 'mimeType': 'text/plain', 'buffer': kurz.encode()}); await pg.wait_for_timeout(400)
     await pg.fill('#purpose', 'Ich will den kurzen Text verstehen'); await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
@@ -699,7 +742,7 @@ async def main():
                 if os.environ.get('CHROME_PATH'): kw['executable_path'] = os.environ['CHROME_PATH']
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
-                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_projects(browser)
+                await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_projects(browser); await test_long(browser)
                 await test_import_logik(browser)
                 await browser.close()
     finally:
