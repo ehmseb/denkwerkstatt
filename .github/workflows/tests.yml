@@ -1,6 +1,6 @@
 name: Tests
 
-# Führt tests/e2e.py aus: alle drei Verbindungsarten mit simulierten Antworten.
+# Führt tests/server.test.js (Server) und tests/e2e.py (alle drei Verbindungsarten) aus.
 # Kein echtes Modell, keine Secrets, keine Kosten.
 # Läuft bei jedem Pull Request auf main, nach jedem Push auf main und von Hand.
 on:
@@ -31,6 +31,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Server-Test
+        run: node --test tests/server.test.js
       - name: Lokale Kopien der CDN-Bibliotheken
         run: npm ci
         working-directory: tests

@@ -1,0 +1,216 @@
+'use strict';
+/* Tests für server.js, ohne Abhängigkeiten: node --test tests/
+   Startet server.js als eigenen Prozess gegen einen simulierten Anbieter, der hier im Test läuft.
+   So kann jeder Test festlegen, wie der Anbieter antwortet (Fehler, kaputtes JSON, Ablehnung). */
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+
+const ROOT = path.join(__dirname, '..');
+const KEY = 'sk-test-GEHEIM-1234567890';
+const PW = 'richtig-langes-passwort';
+
+/* ---------- simulierter Anbieter ---------- */
+let upstream = null, seen = [];
+const ok = (res, text) => res.end(JSON.stringify({ choices: [{ message: { content: text } }] }));
+const mock = http.createServer((req, res) => {
+  let b = ''; req.on('data', c => { b += c; });
+  req.on('end', () => {
+    const body = (() => { try { return JSON.parse(b); } catch (e) { return null; } })();
+    seen.push({ url: req.url, headers: req.headers, body });
+    (upstream || ((q, r) => ok(r, '{"ok":true}')))(req, res, body);
+  });
+});
+
+/* ---------- server.js starten ---------- */
+const procs = [];
+function freePort() {
+  return new Promise(r => { const s = http.createServer().listen(0, () => { const p = s.address().port; s.close(() => r(p)); }); });
+}
+async function start(env) {
+  const port = await freePort();
+  const p = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
+    env: Object.assign({ PATH: process.env.PATH, PORT: String(port) }, env), stdio: ['ignore', 'pipe', 'pipe']
+  });
+  p.log = ''; p.stdout.on('data', d => { p.log += d; }); p.stderr.on('data', d => { p.log += d; });
+  procs.push(p);
+  const base = 'http://127.0.0.1:' + port;
+  for (let i = 0; i < 100; i++) {
+    try { await fetch(base + '/api/config'); return Object.assign(p, { base }); } catch (e) { await new Promise(r => setTimeout(r, 50)); }
+  }
+  throw new Error('server.js startet nicht:\n' + p.log);
+}
+let srv;
+const MOCK = () => 'http://127.0.0.1:' + mock.address().port + '/v1';
+const ENV = () => ({ APP_PASSWORD: PW, LLM_PROVIDER: 'compat', LLM_MODEL: 'modell-a', LLM_FAST_MODEL: 'modell-b',
+  COMPAT_BASE_URL: MOCK(), COMPAT_API_KEY: KEY, RATE_LIMIT_PER_MIN: '1000', MAX_INPUT_CHARS: '2000', ALLOWED_ORIGINS: 'https://erlaubt.example' });
+
+before(async () => { await new Promise(r => mock.listen(0, '127.0.0.1', r)); srv = await start(ENV()); });
+after(() => { procs.forEach(p => p.kill()); mock.close(); });
+
+/* ---------- Hilfen ---------- */
+function llm(s, body, headers) {
+  return fetch(s.base + '/api/llm', { method: 'POST', headers: Object.assign({ 'content-type': 'application/json', 'x-app-password': PW }, headers), body: JSON.stringify(body) });
+}
+// Pfade ohne Normalisierung durch fetch schicken, genau so, wie sie ein Angreifer schicken würde
+function raw(s, rawPath, method = 'GET') {
+  const u = new URL(s.base);
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: u.hostname, port: u.port, path: rawPath, method }, res => {
+      let b = ''; res.on('data', c => { b += c; }); res.on('end', () => resolve({ status: res.statusCode, body: b }));
+    });
+    req.on('error', reject); req.end();
+  });
+}
+const Q = { system: 'Regeln', user: 'Eine Frage' };
+
+/* ---------- Ausliefern der Seite ---------- */
+test('liefert die Seite aus', async () => {
+  const r = await raw(srv, '/');
+  assert.equal(r.status, 200);
+  assert.match(r.body, /<!DOCTYPE html>/i);
+});
+
+test('kein Zugriff auf Dateien ausserhalb von public/', async () => {
+  for (const p of ['/../server.js', '/%2e%2e/server.js', '/..%2fserver.js', '/%2e%2e%2f.env.example', '/..%5cserver.js', '/%2e%2e%2f%2e%2e%2fetc%2fpasswd']) {
+    const r = await raw(srv, p);
+    assert.notEqual(r.status, 200, p);
+    assert.doesNotMatch(r.body, /use strict|APP_PASSWORD|root:/, p);
+  }
+});
+
+test('kaputte Adresse bringt den Server nicht zu Fall', async () => {
+  const r = await raw(srv, '/%E0%A4%A');
+  assert.notEqual(r.status, 200);
+  assert.equal((await raw(srv, '/')).status, 200);
+});
+
+test('nur Lesen erlaubt ausserhalb von /api/', async () => {
+  assert.equal((await raw(srv, '/index.html', 'POST')).status, 405);
+  assert.equal((await raw(srv, '/index.html', 'DELETE')).status, 405);
+});
+
+/* ---------- Zugang ---------- */
+test('ohne oder mit falschem Passwort keine KI-Anfrage', async () => {
+  const n = seen.length;
+  assert.equal((await llm(srv, Q, { 'x-app-password': '' })).status, 401);
+  assert.equal((await llm(srv, Q, { 'x-app-password': PW.replace(/.$/, 'X') })).status, 401);   // gleiche Länge
+  assert.equal(seen.length, n, 'Anbieter darf nicht angefragt werden');
+  assert.equal((await llm(srv, Q)).status, 200);
+});
+
+test('/api/config verrät weder Schlüssel noch Passwort', async () => {
+  const r = await fetch(srv.base + '/api/config'), t = await r.text();
+  assert.equal(r.status, 200);
+  assert.ok(!t.includes(KEY) && !t.includes(PW));
+  assert.equal(JSON.parse(t).password, true);
+});
+
+test('Passwort raten wird gebremst', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3' }));
+  const codes = [];
+  for (let i = 0; i < 5; i++) codes.push((await llm(s, Q, { 'x-app-password': 'falsch' + i })).status);
+  assert.equal(codes.at(-1), 429, String(codes));
+});
+
+/* ---------- Schutz vor Missbrauch und Kosten ---------- */
+test('zu viele Anfragen ergeben 429, ohne den Anbieter zu fragen', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3' }));
+  const codes = [];
+  for (let i = 0; i < 4; i++) codes.push((await llm(s, Q)).status);
+  assert.deepEqual(codes, [200, 200, 200, 429]);
+  const n = seen.length; await llm(s, Q); assert.equal(seen.length, n);
+});
+
+test('zu lange Eingabe wird abgelehnt, bevor sie den Anbieter kostet', async () => {
+  const n = seen.length;
+  assert.equal((await llm(srv, { system: 's', user: 'x'.repeat(2001) })).status, 400);
+  assert.equal((await llm(srv, { system: 's', user: '' })).status, 400);
+  assert.equal(seen.length, n);
+});
+
+test('sehr grosse Anfrage ergibt 413', async () => {
+  let status;
+  try { status = (await llm(srv, { system: 's', user: 'x'.repeat(50000) })).status; } catch (e) { status = 'Verbindung abgebrochen'; }
+  assert.ok(status === 413 || status === 'Verbindung abgebrochen', String(status));
+  assert.equal((await llm(srv, Q)).status, 200, 'Server läuft weiter');
+});
+
+test('ungültiges JSON ergibt 400', async () => {
+  const r = await fetch(srv.base + '/api/llm', { method: 'POST', headers: { 'content-type': 'application/json', 'x-app-password': PW }, body: '{kaputt' });
+  assert.equal(r.status, 400);
+});
+
+test('ohne ALLOW_MODEL_CHOICE bestimmt der Browser weder Anbieter noch Modell', async () => {
+  seen = [];
+  assert.equal((await llm(srv, Object.assign({ provider: 'compat', model: 'teures-modell' }, Q))).status, 200);
+  assert.equal(seen.at(-1).body.model, 'modell-a');
+});
+
+test('fast wählt das schnelle Modell', async () => {
+  seen = [];
+  await llm(srv, Object.assign({ fast: true }, Q));
+  assert.equal(seen.at(-1).body.model, 'modell-b');
+});
+
+test('CORS nur für erlaubte Herkunft', async () => {
+  const a = await fetch(srv.base + '/api/config', { headers: { origin: 'https://erlaubt.example' } });
+  assert.equal(a.headers.get('access-control-allow-origin'), 'https://erlaubt.example');
+  const b = await fetch(srv.base + '/api/config', { headers: { origin: 'https://fremd.example' } });
+  assert.equal(b.headers.get('access-control-allow-origin'), null);
+  const c = await fetch(srv.base + '/api/llm', { method: 'OPTIONS', headers: { origin: 'https://erlaubt.example', 'access-control-request-method': 'POST' } });
+  assert.equal(c.status, 204);
+  assert.match(c.headers.get('access-control-allow-headers') || '', /x-app-password/);
+});
+
+/* ---------- Fehler beim Anbieter ---------- */
+test('Anbieter-Fehler gibt 502 mit Meldung, aber nie den Schlüssel', async () => {
+  // Manche Anbieter wiederholen Teile des Schlüssels in ihrer Fehlermeldung
+  upstream = (q, res) => { res.writeHead(401); res.end(JSON.stringify({ error: { message: 'Invalid API key: ' + q.headers.authorization } })); };
+  try {
+    const r = await llm(srv, Q), t = await r.text();
+    assert.equal(r.status, 502);
+    assert.match(JSON.parse(t).error, /Anbieter-Fehler 401/);
+    assert.ok(!t.includes(KEY), 'Schlüssel in der Antwort: ' + t);
+    await new Promise(r => setTimeout(r, 100));
+    assert.ok(!srv.log.includes(KEY), 'Schlüssel im Server-Log');
+  } finally { upstream = null; }
+});
+
+test('Schlüssel wird auch nicht halb verraten, wenn die Meldung gekürzt wird', async () => {
+  // Der Server kürzt Meldungen auf 300 Zeichen; der Schlüssel steht genau über dieser Grenze
+  upstream = (q, res) => { res.writeHead(400); res.end(JSON.stringify({ error: { message: 'x'.repeat(290) + KEY } })); };
+  try {
+    const t = await (await llm(srv, Q)).text();
+    assert.ok(!t.includes(KEY.slice(0, 10)), 'Teil des Schlüssels in der Antwort: ' + t.slice(-60));
+  } finally { upstream = null; }
+});
+
+test('kaputte Antwort des Anbieters ergibt 502, Server läuft weiter', async () => {
+  upstream = (q, res) => res.end('<html>Bad Gateway</html>');
+  try { assert.equal((await llm(srv, Q)).status, 502); } finally { upstream = null; }
+  assert.equal((await llm(srv, Q)).status, 200);
+});
+
+test('Anbieter ohne JSON-Modus: zweiter Versuch ohne response_format', async () => {
+  // So verhalten sich manche lokale Modelle und kleinere Anbieter
+  seen = [];
+  upstream = (q, res, body) => { if (body.response_format) { res.writeHead(400); return res.end('{"error":"response_format not supported"}'); } ok(res, '{"ok":1}'); };
+  try {
+    const r = await llm(srv, Q);
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).text, '{"ok":1}');
+    assert.equal(seen.length, 2);
+  } finally { upstream = null; }
+});
+
+test('Server ohne Anbieter meldet das verständlich', async () => {
+  const s = await start({ APP_PASSWORD: PW });
+  const cfg = await (await fetch(s.base + '/api/config')).json();
+  assert.equal(cfg.provider, '');
+  const r = await llm(s, Q);
+  assert.equal(r.status, 500);
+  assert.match((await r.json()).error, /LLM_PROVIDER/);
+});
