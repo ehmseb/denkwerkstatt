@@ -393,6 +393,14 @@ function setKey(name, v) {
   memKeys[name] = v;
   try { localStorage.removeItem('dw-key-' + name); sessionStorage.removeItem('dw-key-' + name); if (v) (K.remember ? localStorage : sessionStorage).setItem('dw-key-' + name, v); } catch (e) {}
 }
+/* Zufällige Kennung dieses Browsers, damit der eigene Server jedem Browser ein eigenes Kontingent gibt. Kein Personenbezug. */
+let cid = '';
+function clientId() {
+  if (cid) return cid;
+  try { cid = localStorage.getItem('dw-client') || ''; } catch (e) {}
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(cid)) { cid = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join(''); try { localStorage.setItem('dw-client', cid); } catch (e) {} }
+  return cid;
+}
 function saveK() { try { localStorage.setItem(KKEY, JSON.stringify(K)); } catch (e) {} }
 const ENV = { claude: false, server: null };
 function conn() { if (cfg().endpoint) return 'server'; if (K.conn) return K.conn; if (ENV.server) return 'server'; if (ENV.claude) return 'claude'; return 'direct'; }
@@ -448,6 +456,7 @@ async function callLLM(system, user, o) {
   if (mode === 'server') {
     const c = cfg(), url = c.endpoint || (srvUrl() ? srvUrl() + '/api/llm' : 'api/llm');
     const h = Object.assign({ 'content-type': 'application/json' }, c.headers || {}); const pw = getKey('server'); if (pw && !c.endpoint) h['x-app-password'] = pw;
+    if (!c.endpoint) h['x-dw-client'] = clientId();
     const body = { task: o.task, system, user, fast: !!o.fast };
     if (!c.endpoint && K.sprov) { body.provider = K.sprov; if (K.smodel) body.model = K.smodel; }
     try { return (await fetchJSON(url, { method: 'POST', headers: h, body: JSON.stringify(body) })).text || ''; }

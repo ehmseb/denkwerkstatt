@@ -71,7 +71,8 @@ Beide kombinieren: Seite auf GitHub Pages, Server auf Railway. Dann auf Railway 
 | `COMPAT_BASE_URL` | eigener OpenAI-kompatibler Server, z. B. `http://mein-ollama:11434/v1` |
 | `ALLOW_MODEL_CHOICE` | `1` erlaubt die Wahl von Anbieter und Modell im Browser |
 | `ALLOWED_ORIGINS` | andere Websites, die den Server nutzen dürfen |
-| `RATE_LIMIT_PER_MIN` | Anfragen pro Minute und Adresse (Vorgabe 20) |
+| `RATE_LIMIT_PER_MIN` | Anfragen pro Minute und Browser (Vorgabe 20). Gilt auch für falsche Passwörter, dort pro Adresse. |
+| `RATE_LIMIT_PER_IP` | Obergrenze pro Minute für alle Browser hinter einer Adresse, etwa einer Schule (Vorgabe 15 × `RATE_LIMIT_PER_MIN`, also 300) |
 | `IP_HEADER` | Header, aus dem die Adresse für die Bremse stammt. Nur setzen, wenn ein Proxy davorsteht, der ihn selbst setzt. Auf Railway nicht nötig: Dort gilt automatisch `x-real-ip`. Ohne Proxy leer lassen. |
 | `MAX_OUTPUT_TOKENS` | Obergrenze der Antwortlänge (Vorgabe 4000) |
 | `UPSTREAM_TIMEOUT_MS` | So lange wartet der Server auf den Anbieter, in Millisekunden (Vorgabe 180000, also 3 Minuten). Der Browser wartet selbst höchstens 200 Sekunden, höhere Werte nützen also nichts. |
