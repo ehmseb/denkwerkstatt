@@ -1,0 +1,44 @@
+name: Tests
+
+# Führt tests/server.test.js (Server) und tests/e2e.py (alle drei Verbindungsarten) aus.
+# Kein echtes Modell, keine Secrets, keine Kosten.
+# Läuft bei jedem Pull Request auf main, nach jedem Push auf main und von Hand.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Server-Test
+        run: node --test tests/server.test.js
+      - name: Lokale Kopien der CDN-Bibliotheken
+        run: npm ci
+        working-directory: tests
+      - name: Playwright einrichten
+        run: |
+          pip install playwright python-docx
+          python -m playwright install --with-deps chromium
+      - name: End-to-End-Test
+        run: python tests/e2e.py

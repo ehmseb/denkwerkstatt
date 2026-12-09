@@ -7,7 +7,9 @@ Die Denkwerkstatt ist ein Lese- und Schreibwerkzeug mit Denkanstössen am Rand, 
 - `public/index.html`: das ganze Werkzeug in **einer** Datei (HTML, CSS, JavaScript), ohne Build-Schritt.
 - `server.js`: kleiner Node-Server ohne Abhängigkeiten. Liefert `public/` aus und leitet KI-Anfragen weiter (`/api/config`, `/api/llm`). Schlüssel nur aus Umgebungsvariablen.
 - `tests/e2e.py`: End-to-End-Test aller drei Verbindungsarten mit simulierten Antworten. `tests/mock_upstream.js`: simulierter Anbieter.
+- `tests/server.test.js`: Tests für `server.js` (Zugang, Bremse, Pfade, CORS, Fehler des Anbieters, kein Schlüssel nach aussen). Nur Node, keine Abhängigkeiten.
 - `tests/live_check.py`: Echttest mit einem echten Modell und dem Text aus `tests/fixtures/`. Läuft lokal mit Schlüssel aus der Shell oder über den Workflow `.github/workflows/live-check.yml` (nur von Hand, Schlüssel als Repository-Secret). Rohantworten nie ins Repo.
+- `.github/workflows/tests.yml`: führt `tests/server.test.js` und `tests/e2e.py` bei jedem Pull Request auf `main` und nach jedem Push auf `main` aus. Nur simulierte Antworten, keine Secrets.
 - `.github/workflows/pages.yml`: veröffentlicht `public/` bei jedem Push auf `main` nach https://ehmseb.github.io/denkwerkstatt/.
 
 ## Feste Vorgaben
@@ -22,7 +24,7 @@ Die Denkwerkstatt ist ein Lese- und Schreibwerkzeug mit Denkanstössen am Rand, 
 ## Ablauf
 
 - Nicht direkt auf `main` arbeiten: Branch, Commit, Pull Request. Ein Thema pro PR.
-- Vor jedem PR: `python tests/e2e.py` muss grün sein. Neue Funktionen bekommen dort eigene Prüfungen.
+- Vor jedem PR: `node --test tests/server.test.js` und `python tests/e2e.py` müssen grün sein. Neue Funktionen bekommen dort eigene Prüfungen.
 - **Keine Schlüssel oder Passwörter ins Repo**, auch nicht in Tests, Berichte oder Logs. Echte Schlüssel nur über Umgebungsvariablen.
 - Vor allem, was Geld kostet oder nach aussen wirkt (Deployments, Railway-Projekte, grössere Läufe mit echten Modellen), den Betreiber fragen.
 - Das Repo `ehmseb/ehmsebots` (GymiMate) hat eigene, strengere Regeln in seiner `CLAUDE.md`. Dort nichts ändern ohne ausdrücklichen Auftrag.
@@ -32,5 +34,6 @@ Die Denkwerkstatt ist ein Lese- und Schreibwerkzeug mit Denkanstössen am Rand, 
 ```
 cd tests && npm install && cd ..
 pip install playwright python-docx && python -m playwright install chromium
+node --test tests/server.test.js
 python tests/e2e.py
 ```

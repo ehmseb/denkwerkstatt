@@ -2,7 +2,9 @@ name: Echttest mit echtem Modell
 
 # Läuft nur von Hand (Actions, «Run workflow»), nie bei einem Push, weil jeder Lauf Geld kostet.
 # Schlüssel kommen aus den Repository-Secrets (Settings, Secrets and variables, Actions).
-# Achtung: Das Repo ist öffentlich, Protokoll und Ergebnisdateien dieses Laufs sind für alle sichtbar.
+# Achtung: Das Repo ist öffentlich. Das Protokoll zeigt nur Bewertungen, keine Rohantworten.
+# Die Ergebnisdatei (Artefakt, 14 Tage) enthält Rohantworten und Eingaben und ist für alle angemeldeten
+# GitHub-Nutzenden herunterladbar. Deshalb nur mit Texten ohne Personendaten testen.
 on:
   workflow_dispatch:
     inputs:
@@ -51,7 +53,6 @@ jobs:
           LIVE_FAST_MODEL: ${{ inputs.fast_model }}
           LIVE_LEVELS: ${{ inputs.levels }}
           LIVE_OUT: live-out
-          LIVE_PRINT_RAW: '1'
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
         run: python tests/live_check.py
