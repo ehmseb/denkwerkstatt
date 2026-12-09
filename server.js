@@ -35,6 +35,11 @@ const PER_MIN = Number(E.RATE_LIMIT_PER_MIN) || 20;
 const MAX_TOKENS = Number(E.MAX_OUTPUT_TOKENS) || 4000;
 const MAX_INPUT = Number(E.MAX_INPUT_CHARS) || 120000;
 const TIMEOUT = Number(E.UPSTREAM_TIMEOUT_MS) || 180000;
+/* Absenderadresse für die Bremse. Nur einem Header trauen, den ein vorgeschalteter Proxy selbst setzt,
+   sonst erfindet jede Anfrage eine neue Adresse. Railway setzt X-Real-IP; anderswo IP_HEADER angeben, ohne Proxy leer lassen.
+   Mehrere Einträge (X-Forwarded-For): der letzte stammt vom Proxy, was davor steht, kann der Client erfunden haben. */
+const IP_HEADER = (E.IP_HEADER || (E.RAILWAY_ENVIRONMENT_NAME || E.RAILWAY_ENVIRONMENT ? 'x-real-ip' : '')).toLowerCase();
+const clientIp = req => String((IP_HEADER && req.headers[IP_HEADER]) || req.socket.remoteAddress || '').split(',').pop().trim();
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.md': 'text/markdown; charset=utf-8' };
 
@@ -108,7 +113,7 @@ const scrub = t => SECRETS.reduce((s, k) => s.split(k).join('[Schlüssel entfern
 
 async function handleLLM(req, res) {
   // Bremse vor dem Passwort, damit auch falsche Passwörter zählen und Raten langsam bleibt
-  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  const ip = clientIp(req);
   if (limited(ip)) return send(res, 429, { error: 'Zu viele Anfragen. Bitte einen Moment warten.' });
   if (PASSWORD && !same(req.headers['x-app-password'] || '', PASSWORD)) return send(res, 401, { error: 'Zugangspasswort fehlt oder ist falsch.' });
   let b;

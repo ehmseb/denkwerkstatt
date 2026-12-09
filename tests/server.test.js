@@ -124,6 +124,39 @@ test('zu viele Anfragen ergeben 429, ohne den Anbieter zu fragen', async () => {
   const n = seen.length; await llm(s, Q); assert.equal(seen.length, n);
 });
 
+/* ---------- Absenderadresse für die Bremse ---------- */
+// Wer bei jeder Anfrage eine andere Adresse vorgibt, darf die Bremse nicht umgehen.
+const burst = async (s, n, hdr) => { const c = []; for (let i = 0; i < n; i++) c.push((await llm(s, Q, hdr(i))).status); return c; };
+
+test('erfundene X-Forwarded-For umgeht die Bremse nicht', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3' }));
+  const c = await burst(s, 5, i => ({ 'x-forwarded-for': '10.0.0.' + i }));
+  assert.equal(c.at(-1), 429, String(c));
+});
+
+test('erfundene X-Real-IP umgeht die Bremse nicht, wenn kein Proxy davorsteht', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3' }));
+  const c = await burst(s, 5, i => ({ 'x-real-ip': '10.0.0.' + i }));
+  assert.equal(c.at(-1), 429, String(c));
+});
+
+test('auf Railway zählt die Adresse, die Railway in X-Real-IP setzt', async () => {
+  // Railway setzt X-Real-IP selbst (docs.railway.com, Specs & Limits). Zwei Klassen an zwei Schulen bremsen sich nicht gegenseitig.
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3', RAILWAY_ENVIRONMENT_NAME: 'production' }));
+  assert.deepEqual(await burst(s, 4, () => ({ 'x-real-ip': '198.51.100.1' })), [200, 200, 200, 429]);
+  assert.equal((await llm(s, Q, { 'x-real-ip': '198.51.100.2' })).status, 200);
+  const c = await burst(s, 3, i => ({ 'x-real-ip': '198.51.100.1', 'x-forwarded-for': '10.0.0.' + i }));
+  assert.ok(c.every(x => x === 429), 'X-Forwarded-For darf auf Railway nichts ändern: ' + c);
+});
+
+test('IP_HEADER=x-forwarded-for: zählt der Eintrag des Proxys, nicht der vorangestellte', async () => {
+  // Ein Proxy hängt die Adresse, die er sieht, hinten an. Was davor steht, kann der Client erfunden haben.
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3', IP_HEADER: 'x-forwarded-for' }));
+  const c = await burst(s, 5, i => ({ 'x-forwarded-for': '10.0.0.' + i + ', 203.0.113.7' }));
+  assert.equal(c.at(-1), 429, String(c));
+  assert.equal((await llm(s, Q, { 'x-forwarded-for': '203.0.113.8' })).status, 200);
+});
+
 test('zu lange Eingabe wird abgelehnt, bevor sie den Anbieter kostet', async () => {
   const n = seen.length;
   assert.equal((await llm(srv, { system: 's', user: 'x'.repeat(2001) })).status, 400);
