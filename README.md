@@ -73,7 +73,7 @@ Beide kombinieren: Seite auf GitHub Pages, Server auf Railway. Dann auf Railway 
 | `ALLOWED_ORIGINS` | andere Websites, die den Server nutzen dürfen |
 | `RATE_LIMIT_PER_MIN` | Anfragen pro Minute und Adresse (Vorgabe 20) |
 | `MAX_OUTPUT_TOKENS` | Obergrenze der Antwortlänge (Vorgabe 4000) |
-| `UPSTREAM_TIMEOUT_MS` | So lange wartet der Server auf den Anbieter, in Millisekunden (Vorgabe 180000, also 3 Minuten) |
+| `UPSTREAM_TIMEOUT_MS` | So lange wartet der Server auf den Anbieter, in Millisekunden (Vorgabe 180000, also 3 Minuten). Der Browser wartet selbst höchstens 200 Sekunden, höhere Werte nützen also nichts. |
 
 ## Lokal starten
 

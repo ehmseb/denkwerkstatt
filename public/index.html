@@ -398,11 +398,18 @@ const ENV = { claude: false, server: null };
 function conn() { if (cfg().endpoint) return 'server'; if (K.conn) return K.conn; if (ENV.server) return 'server'; if (ENV.claude) return 'claude'; return 'direct'; }
 const baseOf = p => (K.base[p] || PROV[p].base).replace(/\/+$/, '');
 const srvUrl = () => (K.server || '').replace(/\/+$/, '');
+/* Höchstens WAIT ms auf eine Antwort warten, sonst bleibt der Knopf bei einem schweigenden Anbieter für immer auf «Denke nach …».
+   Etwas länger als der eigene Server (180 s), damit dessen genauere Meldung zuerst ankommt. */
+const WAIT = 200000;
 async function fetchJSON(url, init) {
-  let r;
-  try { r = await fetch(url, init); }
-  catch (e) { let h = url; try { h = new URL(url, location.href).host; } catch (_) {} throw { message: 'Keine Verbindung zu ' + h + '. Mögliche Gründe: falsche Adresse, der Anbieter erlaubt keine Anfragen direkt aus dem Browser, oder die Seite läuft in Claude, wo externe Verbindungen gesperrt sind. Dann hilft der eigene Server.' }; }
-  const t = await r.text();
+  const ac = new AbortController(), timer = setTimeout(() => ac.abort(), WAIT);
+  const late = { message: 'Der Anbieter hat nicht rechtzeitig geantwortet. Bitte nochmals versuchen, bei langen Texten eventuell abschnittsweise.' };
+  let r, t;
+  try {
+    try { r = await fetch(url, Object.assign({}, init, { signal: ac.signal })); }
+    catch (e) { if (ac.signal.aborted) throw late; let h = url; try { h = new URL(url, location.href).host; } catch (_) {} throw { message: 'Keine Verbindung zu ' + h + '. Mögliche Gründe: falsche Adresse, der Anbieter erlaubt keine Anfragen direkt aus dem Browser, oder die Seite läuft in Claude, wo externe Verbindungen gesperrt sind. Dann hilft der eigene Server.' }; }
+    try { t = await r.text(); } catch (e) { throw ac.signal.aborted ? late : { message: 'Die Verbindung zum Anbieter ist mitten in der Antwort abgebrochen. Bitte nochmals versuchen.' }; }
+  } finally { clearTimeout(timer); }
   if (!r.ok) {
     let m = t; try { const j = JSON.parse(t); m = (j.error && (j.error.message || j.error)) || j.message || j.detail || t; } catch (_) {}
     /* Manche Anbieter wiederholen den Schlüssel in der Fehlermeldung: vor dem Kürzen entfernen, damit auch kein Teil davon sichtbar wird. */
