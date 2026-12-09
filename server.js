@@ -76,7 +76,7 @@ async function upstream(url, headers, body) {
   const t = await r.text();
   if (!r.ok) {
     let m = t; try { const j = JSON.parse(t); m = (j.error && (j.error.message || j.error)) || j.message || j.detail || t; } catch (_) {}
-    const e = new Error(String(typeof m === 'string' ? m : JSON.stringify(m)).slice(0, 300)); e.status = r.status; throw e;
+    const e = new Error(scrub(typeof m === 'string' ? m : JSON.stringify(m)).slice(0, 300)); e.status = r.status; throw e;
   }
   return JSON.parse(t);
 }
@@ -101,10 +101,15 @@ async function callModel(id, model, system, user) {
   return (c && c.message && c.message.content) || '';
 }
 
+// Schlüssel aus Texten entfernen, die nach aussen gehen: Manche Anbieter wiederholen ihn in Fehlermeldungen.
+const SECRETS = Object.values(P).map(p => p.key).filter(k => k && k.length >= 8);
+const scrub = t => SECRETS.reduce((s, k) => s.split(k).join('[Schlüssel entfernt]'), String(t));
+
 async function handleLLM(req, res) {
-  if (PASSWORD && !same(req.headers['x-app-password'] || '', PASSWORD)) return send(res, 401, { error: 'Zugangspasswort fehlt oder ist falsch.' });
+  // Bremse vor dem Passwort, damit auch falsche Passwörter zählen und Raten langsam bleibt
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   if (limited(ip)) return send(res, 429, { error: 'Zu viele Anfragen. Bitte einen Moment warten.' });
+  if (PASSWORD && !same(req.headers['x-app-password'] || '', PASSWORD)) return send(res, 401, { error: 'Zugangspasswort fehlt oder ist falsch.' });
   let b;
   try { b = JSON.parse(await readBody(req, MAX_INPUT * 4 + 10000)); } catch (e) { return send(res, e.status || 400, { error: e.status ? e.message : 'Ungültige Anfrage.' }); }
   const system = String(b.system || ''), user = String(b.user || '');
@@ -120,8 +125,9 @@ async function handleLLM(req, res) {
     const text = await callModel(provider, model, system, user);
     send(res, 200, { text });
   } catch (e) {
-    console.error('[llm]', provider, model, e.status || '', e.message);
-    send(res, 502, { error: 'Anbieter-Fehler' + (e.status ? ' ' + e.status : '') + ': ' + e.message });
+    const m = scrub(e.message);
+    console.error('[llm]', provider, model, e.status || '', m);
+    send(res, 502, { error: 'Anbieter-Fehler' + (e.status ? ' ' + e.status : '') + ': ' + m });
   }
 }
 
