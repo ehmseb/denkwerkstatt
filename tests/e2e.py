@@ -813,6 +813,74 @@ async def test_fehler_schluessel(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
+NAMELESS = r"""() => [...document.querySelectorAll('button, input:not([type=hidden]):not([hidden]), textarea, select, [tabindex]:not([tabindex="-1"])')].filter(e => {
+  if (!e.getClientRects().length || e.closest('[hidden]') || (e.closest('dialog') && !e.closest('dialog').open)) return false;
+  const lab = (e.id && document.querySelector('label[for="' + e.id + '"]')) || e.closest('label');
+  const by = e.getAttribute('aria-labelledby');
+  const name = (e.getAttribute('aria-label') || (by && by.split(' ').map(i => (document.getElementById(i) || {}).textContent || '').join(' ')) || (lab && lab.textContent) || e.title || e.placeholder || (/^(BUTTON)$/.test(e.tagName) ? e.textContent : '') || '').trim();
+  return !name;
+}).map(e => e.outerHTML.slice(0, 90))"""
+
+async def focus_in(pg, sel):
+    return await pg.evaluate('s => !!document.activeElement && !!document.activeElement.closest(s)', sel)
+
+async def test_tastatur(browser):
+    print('O  Tastatur und Bedienbarkeit')
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    # Jedes sichtbare Bedienelement hat einen Namen, in beiden Modi, mit Denkanstössen und offenen Dialogen
+    await pg.click('.seg [data-v=schreiben]'); await pg.click('[data-act=review]'); await pg.wait_for_timeout(300)
+    await pg.click('[data-part=pw1] [data-act=draft]'); await pg.wait_for_timeout(300)
+    ohne = await pg.evaluate(NAMELESS)
+    await pg.click('.seg [data-v=lesen]'); await pg.wait_for_timeout(200)
+    ohne += await pg.evaluate(NAMELESS)
+    await pg.click('#ai'); await pg.wait_for_timeout(200); ohne += await pg.evaluate(NAMELESS); await pg.keyboard.press('Escape')
+    await pg.click('#pjbtn'); await pg.wait_for_timeout(200); ohne += await pg.evaluate(NAMELESS); await pg.keyboard.press('Escape')
+    check('alle Bedienelemente haben einen Namen', not ohne, '; '.join(ohne[:4]))
+    check('Umschalter melden ihren Zustand', await pg.get_attribute('.seg [data-v=lesen]', 'aria-pressed') == 'true' and await pg.get_attribute('.seg [data-v=schreiben]', 'aria-pressed') == 'false')
+
+    # Dialoge: mit der Tastatur öffnen, Fokus bleibt drin, Esc schliesst, Fokus kehrt zurück
+    for knopf, dlg in (('#ai', '#kidlg'), ('#pjbtn', '#pjdlg')):
+        await pg.focus(knopf); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(200)
+        offen = await pg.evaluate(f"document.querySelector('{dlg}').open")
+        drin = await focus_in(pg, dlg)
+        for _ in range(30): await pg.keyboard.press('Tab')
+        drin = drin and await focus_in(pg, dlg)
+        await pg.keyboard.press('Escape'); await pg.wait_for_timeout(150)
+        check(f'{dlg}: Enter öffnet, Fokus bleibt im Dialog, Esc schliesst', offen and drin and not await pg.evaluate(f"document.querySelector('{dlg}').open"))
+        check(f'{dlg}: Fokus kehrt zum Knopf zurück', await pg.evaluate(f"document.activeElement === document.querySelector('{knopf}')"))
+
+    # Rückfrage-Dialog: Esc bricht ab, ohne etwas zu ändern, und der nächste Aufruf klappt
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(300)
+    drop = pg.locator('.note.prov:not(.done) [data-act=drop]').first
+    offen_vorher = await pg.locator('.note.prov:not(.done)').count()
+    await drop.focus(); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(150)
+    check('Verwerfen: Eingabefeld hat den Fokus', await pg.evaluate("document.activeElement && document.activeElement.id === 'dlgta'"))
+    await pg.keyboard.type('nur getippt'); await pg.keyboard.press('Escape'); await pg.wait_for_timeout(150)
+    check('Esc im Rückfrage-Dialog ändert nichts', not await pg.is_visible('#dlg') and await pg.locator('.note.prov:not(.done)').count() == offen_vorher and 'nur getippt' not in await pg.inner_text('#app'))
+    await pg.locator('.note.prov:not(.done) [data-act=drop]').first.click(); await pg.fill('#dlgta', 'mit Grund'); await pg.keyboard.press('Tab'); await pg.keyboard.press('Tab'); await pg.keyboard.press('Enter'); await pg.wait_for_timeout(150)
+    check('danach klappt Verwerfen mit Tab und Enter', 'mit Grund' in await pg.inner_text('#app') and await pg.locator('.note.prov:not(.done)').count() == offen_vorher - 1)
+    # Datei öffnen geht auch ohne Maus
+    await pg.click('.brand h1')  # Startpunkt für Tab: oben auf der Seite
+    erreicht = False
+    for _ in range(12):
+        await pg.keyboard.press('Tab')
+        if await pg.evaluate("(document.activeElement.textContent || '').trim() === 'Datei öffnen'"):
+            erreicht = True; break
+    check('«Datei öffnen» ist mit Tab erreichbar', erreicht)
+    if erreicht:
+        try:
+            async with pg.expect_file_chooser(timeout=2000) as fc:
+                await pg.keyboard.press('Enter')
+            await (await fc.value).set_files({'name': 'tast.txt', 'mimeType': 'text/plain', 'buffer': 'Mit der Tastatur geöffnet.\n\nZweiter Absatz.'.encode()})
+            await pg.wait_for_timeout(400)
+            check('«Datei öffnen» mit Enter öffnet die Dateiauswahl', 'Mit der Tastatur geöffnet.' in await pg.inner_text('#app'))
+        except Exception as e:
+            check('«Datei öffnen» mit Enter öffnet die Dateiauswahl', False, str(e)[:80])
+
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
 def http(path, data=None, headers=None):
     req = urllib.request.Request(f'http://localhost:{SRV_PORT}{path}', data=json.dumps(data).encode() if data else None, headers=headers or {}, method='POST' if data else 'GET')
     try:
@@ -896,7 +964,7 @@ async def main():
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
                 await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_projects(browser); await test_long(browser)
-                await test_import_logik(browser); await test_didaktik(browser); await test_fehler_schluessel(browser)
+                await test_import_logik(browser); await test_didaktik(browser); await test_fehler_schluessel(browser); await test_tastatur(browser)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()
