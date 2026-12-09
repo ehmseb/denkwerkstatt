@@ -9,6 +9,7 @@ Die Denkwerkstatt ist ein Lese- und Schreibwerkzeug mit Denkanstössen am Rand, 
 - `tests/e2e.py`: End-to-End-Test aller drei Verbindungsarten mit simulierten Antworten. `tests/mock_upstream.js`: simulierter Anbieter.
 - `tests/server.test.js`: Tests für `server.js` (Zugang, Bremse, Pfade, CORS, Fehler des Anbieters, kein Schlüssel nach aussen). Nur Node, keine Abhängigkeiten.
 - `tests/live_check.py`: Echttest mit einem echten Modell und dem Text aus `tests/fixtures/`. Läuft lokal mit Schlüssel aus der Shell oder über den Workflow `.github/workflows/live-check.yml` (nur von Hand, Schlüssel als Repository-Secret). Rohantworten nie ins Repo.
+- `docs/tests/automatisch.md`: was die automatischen Tests abdecken, was sie gefunden haben und was nicht automatisch geprüft wird.
 - `.github/workflows/tests.yml`: führt `tests/server.test.js` und `tests/e2e.py` bei jedem Pull Request auf `main` und nach jedem Push auf `main` aus. Nur simulierte Antworten, keine Secrets.
 - `.github/workflows/pages.yml`: veröffentlicht `public/` bei jedem Push auf `main` nach https://ehmseb.github.io/denkwerkstatt/.
 
