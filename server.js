@@ -32,6 +32,7 @@ const CHOICE = E.ALLOW_MODEL_CHOICE === '1';
 const PASSWORD = E.APP_PASSWORD || '';
 const ORIGINS = (E.ALLOWED_ORIGINS || '').split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
 const PER_MIN = Number(E.RATE_LIMIT_PER_MIN) || 20;
+const PER_IP = Number(E.RATE_LIMIT_PER_IP) || PER_MIN * 15;
 const MAX_TOKENS = Number(E.MAX_OUTPUT_TOKENS) || 4000;
 const MAX_INPUT = Number(E.MAX_INPUT_CHARS) || 120000;
 const TIMEOUT = Number(E.UPSTREAM_TIMEOUT_MS) || 180000;
@@ -53,7 +54,7 @@ function cors(req, res) {
   if (o && (ORIGINS.includes('*') || ORIGINS.includes(o))) {
     res.setHeader('access-control-allow-origin', ORIGINS.includes('*') ? '*' : o);
     res.setHeader('vary', 'origin');
-    res.setHeader('access-control-allow-headers', 'content-type, x-app-password');
+    res.setHeader('access-control-allow-headers', 'content-type, x-app-password, x-dw-client');
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
   }
 }
@@ -61,13 +62,17 @@ function same(a, b) {
   const x = crypto.createHash('sha256').update(String(a)).digest(), y = crypto.createHash('sha256').update(String(b)).digest();
   return crypto.timingSafeEqual(x, y);
 }
+/* Bremse: Zeitstempel der letzten Minute pro Schlüssel. Alte Einträge werden weggeräumt statt alles zu löschen,
+   sonst könnte eine Flut neuer Schlüssel die Zähler der anderen zurücksetzen. */
 const hits = new Map();
-function limited(ip) {
-  const now = Date.now(), list = (hits.get(ip) || []).filter(t => now - t < 60000);
-  list.push(now); hits.set(ip, list);
-  if (hits.size > 5000) hits.clear();
-  return list.length > PER_MIN;
+function recent(key, now) { return (hits.get(key) || []).filter(t => now - t < 60000); }
+function count(key, max) {
+  const now = Date.now(), list = recent(key, now);
+  list.push(now); hits.set(key, list);
+  if (hits.size > 10000) { for (const [k, v] of hits) if (now - v[v.length - 1] >= 60000) hits.delete(k); if (hits.size > 10000) hits.clear(); }
+  return list.length > max;
 }
+const full = (key, max) => recent(key, Date.now()).length >= max;
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
@@ -113,9 +118,11 @@ const scrub = t => SECRETS.reduce((s, k) => s.split(k).join('[Schlüssel entfern
 
 async function handleLLM(req, res) {
   // Bremse vor dem Passwort, damit auch falsche Passwörter zählen und Raten langsam bleibt
-  const ip = clientIp(req);
-  if (limited(ip)) return send(res, 429, { error: 'Zu viele Anfragen. Bitte einen Moment warten.' });
-  if (PASSWORD && !same(req.headers['x-app-password'] || '', PASSWORD)) return send(res, 401, { error: 'Zugangspasswort fehlt oder ist falsch.' });
+  // Jeder Browser hat sein Kontingent (PER_MIN), die Adresse als Ganzes eine Obergrenze (PER_IP): Eine Klasse hinter einer
+  // Schuladresse bremst sich nicht gegenseitig, erfundene Kennungen enden an der Obergrenze. Falsche Passwörter zählen pro Adresse.
+  const ip = clientIp(req), id = String(req.headers['x-dw-client'] || ''), who = /^[A-Za-z0-9_-]{8,64}$/.test(id) ? ip + '|' + id : ip;
+  if (full('f:' + ip, PER_MIN) || count('a:' + ip, PER_IP) || count('c:' + who, PER_MIN)) return send(res, 429, { error: 'Zu viele Anfragen. Bitte einen Moment warten.' });
+  if (PASSWORD && !same(req.headers['x-app-password'] || '', PASSWORD)) { count('f:' + ip, Infinity); return send(res, 401, { error: 'Zugangspasswort fehlt oder ist falsch.' }); }
   let b;
   try { b = JSON.parse(await readBody(req, MAX_INPUT * 4 + 10000)); } catch (e) { return send(res, e.status || 400, { error: e.status ? e.message : 'Ungültige Anfrage.' }); }
   const system = String(b.system || ''), user = String(b.user || '');

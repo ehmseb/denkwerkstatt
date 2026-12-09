@@ -510,6 +510,7 @@ async def test_einbau(browser):
     if api:
         h, b = api[0]['headers'], api[0]['body']
         check('eigene Header der Website mitgeschickt', h.get('x-gymi-token') == 'sitzung-123')
+        check('keine Browser-Kennung an die Website (sie hat ihre eigene Anmeldung, und fremde Header stören CORS)', 'x-dw-client' not in h)
         check('kein altes Serverpasswort und keine Modellwahl aus dem Browser', 'x-app-password' not in h and 'provider' not in b and 'model' not in b, str(b.keys()))
         check('Anfrage im vereinbarten Format {task, system, user, fast}', b.get('task') == 'karte' and isinstance(b.get('fast'), bool) and 'DATEN:' in b.get('user', ''))
         check('kontext der Website im Systemprompt', 'SchülerIn der 3. Klasse' in b.get('system', '') and 'Lehrperson' not in b.get('system', ''))
@@ -922,6 +923,7 @@ async def test_server(browser):
     check('mit Passwort beantwortet', st == 200 and json.loads(body).get('text'))
     check('fremder Anbieter abgelehnt', http('/api/llm', {'system': 's', 'user': 'x', 'provider': 'mistral', 'model': 'm'}, {'x-app-password': 'geheim'})[0] == 400)
     ctx = await new_ctx(browser); pg = await ctx.new_page(); errs = watch(pg)
+    ids = []; pg.on('request', lambda r: ids.append(r.headers.get('x-dw-client')) if r.url.endswith('/api/llm') else None)
     await pg.goto(f'http://localhost:{SRV_PORT}/'); await pg.wait_for_timeout(1500)
     check('Seite erkennt Server', 'Server' in await pg.text_content('#ai'))
     await pg.click('[data-act=map]'); await pg.wait_for_timeout(800)
@@ -935,6 +937,14 @@ async def test_server(browser):
     await pg.select_option('#ki-sprov', 'anthropic'); await pg.fill('#ki-smodel', 'claude-sonnet-5-5'); await pg.click('#ki-save'); await pg.wait_for_timeout(300)
     await pg.click('.seg [data-v=schreiben]'); await pg.click('[data-act=review]'); await pg.wait_for_timeout(800)
     check('Prüfen über gewählten Anbieter', await pg.locator('.note.prov').count() >= 1)
+    await pg.reload(); await pg.wait_for_timeout(800); await pg.click('[data-act=review]'); await pg.wait_for_timeout(800)
+    check('jede Anfrage trägt dieselbe zufällige Browser-Kennung, auch nach dem Neuladen', len(ids) >= 3 and len(set(ids)) == 1 and re.fullmatch(r'[0-9a-f]{24}', ids[0] or ''), str(ids))
+    other = await ctx.browser.new_context(); p2 = await other.new_page(); i2 = []
+    p2.on('request', lambda r: i2.append(r.headers.get('x-dw-client')) if r.url.endswith('/api/llm') else None)
+    await p2.goto(f'http://localhost:{SRV_PORT}/'); await p2.wait_for_timeout(800)
+    await p2.click('[data-act=map]'); await p2.wait_for_timeout(500)
+    check('ein anderer Browser hat eine andere Kennung', i2 and i2[0] and i2[0] != ids[0], str(i2))
+    await other.close()
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 

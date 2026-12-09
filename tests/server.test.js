@@ -157,6 +157,43 @@ test('IP_HEADER=x-forwarded-for: zählt der Eintrag des Proxys, nicht der vorang
   assert.equal((await llm(s, Q, { 'x-forwarded-for': '203.0.113.8' })).status, 200);
 });
 
+/* ---------- Bremse pro Browser, mit Obergrenze pro Adresse ---------- */
+// Eine Klasse sitzt hinter einer Schuladresse. Jeder Browser hat sein eigenes Kontingent, die Adresse als Ganzes eine Obergrenze.
+const cid = i => ({ 'x-dw-client': 'browser-' + String(i).padStart(4, '0') + '-abcdef' });
+
+test('eine ganze Klasse hinter einer Adresse bremst sich nicht gegenseitig', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3', RATE_LIMIT_PER_IP: '60' }));
+  const c = [];
+  for (let k = 0; k < 2; k++) for (let i = 0; i < 25; i++) c.push((await llm(s, Q, cid(i))).status);
+  assert.ok(c.every(x => x === 200), String(c));
+});
+
+test('ein einzelner Browser wird trotzdem gebremst, die anderen nicht', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3', RATE_LIMIT_PER_IP: '60' }));
+  assert.deepEqual(await burst(s, 4, () => cid(1)), [200, 200, 200, 429]);
+  assert.equal((await llm(s, Q, cid(2))).status, 200);
+});
+
+test('erfundene Kennungen enden an der Obergrenze der Adresse', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3', RATE_LIMIT_PER_IP: '10' }));
+  const c = await burst(s, 12, cid);
+  assert.deepEqual(c.slice(-2), [429, 429], String(c));
+  const n = seen.length; await llm(s, Q, cid(99)); assert.equal(seen.length, n, 'Anbieter trotz Obergrenze gefragt');
+});
+
+test('Passwort raten bleibt pro Adresse gebremst, auch mit wechselnden Kennungen', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3', RATE_LIMIT_PER_IP: '100' }));
+  const c = await burst(s, 6, i => Object.assign(cid(i), { 'x-app-password': 'falsch' + i }));
+  assert.equal(c.at(-1), 429, String(c));
+  assert.equal((await llm(s, Q, cid(50))).status, 429, 'nach dem Raten auch richtige Anfragen kurz gesperrt');
+});
+
+test('unbrauchbare Kennung zählt wie keine Kennung', async () => {
+  const s = await start(Object.assign(ENV(), { RATE_LIMIT_PER_MIN: '3', RATE_LIMIT_PER_IP: '60' }));
+  const c = await burst(s, 4, i => ({ 'x-dw-client': '<' + i + '>' }));
+  assert.equal(c.at(-1), 429, String(c));
+});
+
 test('zu lange Eingabe wird abgelehnt, bevor sie den Anbieter kostet', async () => {
   const n = seen.length;
   assert.equal((await llm(srv, { system: 's', user: 'x'.repeat(2001) })).status, 400);
