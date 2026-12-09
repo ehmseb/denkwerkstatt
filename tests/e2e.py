@@ -14,6 +14,7 @@ Prüft alle drei Verbindungsarten mit simulierten Antworten:
   J  Projekte: anlegen, wechseln, umbenennen, löschen, Übernahme alter Daten
   K  Lange Dokumente: Landkarte in Teilen, Abgleich mit Vorrang für Notizen
   L  Import, Markierungen und Daten für die KI
+  M  Didaktik: erst selbst denken, Bearbeitetes bleibt, eigener Text ist geschützt
 
 Vorbereitung (einmalig):
   cd tests && npm install
@@ -660,6 +661,71 @@ async def test_import_logik(browser):
     check('keine Skriptfehler', not errs, '; '.join(errs))
     await ctx.close()
 
+# ---------- M  Didaktik: erst selbst denken, Bearbeitetes bleibt, eigener Text ist geschützt ----------
+
+async def test_didaktik(browser):
+    print('M  Didaktik und Schreibweg')
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    n_calls = lambda: pg.evaluate('window.__calls.length')
+    # Erst selbst denken: ohne eigenen Beitrag keine Anfrage an die KI
+    n = await n_calls()
+    await pg.fill('#purpose', ''); await pg.click('[data-act=map]'); await pg.wait_for_timeout(300)
+    check('Stufe mittel: ohne Leseziel keine Landkarte, Hinweis an die Person', await n_calls() == n and 'Leseziel' in (await pg.text_content('#msg') or ''))
+    await pg.fill('#kern', 'Nur zwei Sätze. Mehr nicht.'); await pg.click('[data-act=compare]'); await pg.wait_for_timeout(300)
+    check('ohne eigene Kernpunkte kein Abgleich', await n_calls() == n and 'Kernpunkte' in (await pg.text_content('#msg') or ''))
+    await pg.click('[data-act=level][data-v=leicht]'); await pg.fill('#purpose', ''); await pg.click('[data-act=map]'); await pg.wait_for_timeout(300)
+    check('Stufe leicht: Landkarte auch ohne Leseziel', await n_calls() == n + 1)
+    await pg.click('[data-act=level][data-v=mittel]')
+    await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(200)
+    n = await n_calls()
+    await pg.click('[data-part=pw3] [data-act=draft]'); await pg.wait_for_timeout(200)
+    check('ohne eigene Stichworte kein Absatz', await n_calls() == n and 'Stichworten' in (await pg.text_content('#msg') or ''))
+    await pg.click('[data-part=pw3] [data-act=variants]'); await pg.wait_for_timeout(200)
+    check('ohne eigenen Text keine Varianten', await n_calls() == n)
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+    # Bearbeitete Denkanstösse bleiben, offene werden ersetzt
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await pg.locator('[data-margin=s2] [data-act=drop]').click(); await pg.fill('#dlgta', 'passt nicht zur Klasse'); await pg.click('#dlgok'); await pg.wait_for_timeout(150)
+    await pg.locator('[data-margin=s3] [data-act=take]').click(); await pg.fill('#dlgta', 'Einstieg beim Bakterium'); await pg.click('#dlgok'); await pg.wait_for_timeout(150)
+    await pg.click('[data-act=map]'); await pg.wait_for_timeout(400)
+    txt = await pg.inner_text('#app')
+    check('neue Landkarte: verworfener Anstoss bleibt mit Grund', 'passt nicht zur Klasse' in txt and await pg.locator('[data-margin=s2] .note.prov.done').count() == 1)
+    check('neue Landkarte: aufgegriffener Anstoss bleibt, Notiz dazu auch', 'Einstieg beim Bakterium' in txt and await pg.locator('[data-margin=s3] .note.prov.done').count() == 1)
+    check('neue Landkarte: offene Anstösse sind die neuen', await pg.locator('.note.prov:not(.done)').count() == 2)
+    await pg.locator('[data-margin=s2] [data-act=undo]').click(); await pg.wait_for_timeout(150)
+    check('Rückgängig macht den Anstoss wieder offen', await pg.locator('[data-margin=s2] .note.prov:not(.done) [data-act=take]').count() == 1)
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
+    # Eigener Text ist geschützt
+    ctx = await new_ctx(browser, stub=True); pg = await ctx.new_page(); errs = watch(pg)
+    await pg.goto(PAGE); await pg.wait_for_timeout(800)
+    await pg.click('.seg [data-v=schreiben]'); await pg.wait_for_timeout(200)
+    own = await pg.input_value('#tx-pw1')
+    await pg.click('[data-part=pw1] [data-act=draft]'); await pg.wait_for_timeout(300)
+    check('Entwurf überschreibt eigenen Text nicht, sondern kommt als Vorschlag', await pg.input_value('#tx-pw1') == own and 'Entwurfstext aus Stichworten.' in await pg.text_content('[data-margin=pw1]'))
+    await pg.click('[data-part=pw1] [data-act=closevar]') if await pg.locator('[data-part=pw1] [data-act=closevar]').count() else None
+    satz = 'Die Waschmaschine läuft nur mit 30 Grad, und trotzdem ist der Fleck danach weg.'
+    a = own.index(satz)
+    await pg.evaluate('([a, b]) => { const t = document.querySelector("#tx-pw1"); t.focus(); t.setSelectionRange(a, b); }', [a, a + len(satz)])
+    await pg.click('[data-part=pw1] [data-act=variants]'); await pg.wait_for_timeout(300)
+    await pg.locator('[data-margin=pw1] [data-act=usevar]:not([data-how=append])').nth(1).click(); await pg.wait_for_timeout(200)
+    check('Variante ersetzt nur die markierte Stelle', await pg.input_value('#tx-pw1') == own[:a] + 'V2' + own[a + len(satz):], (await pg.input_value('#tx-pw1'))[:120])
+    await pg.click('[data-act=review]'); await pg.wait_for_timeout(300)
+    stich = await pg.input_value('#st-pw1')
+    await pg.locator('[data-margin=pw1] .note.prov:not(.done) [data-act=take]').first.click(); await pg.fill('#dlgta', 'Vorhersage zuerst'); await pg.click('#dlgok'); await pg.wait_for_timeout(200)
+    check('Aufgreifen beim Schreiben ergänzt die eigenen Stichworte', await pg.input_value('#st-pw1') == stich.rstrip() + '\n- Vorhersage zuerst')
+    await pg.click('[data-part=pw1] [data-act=delpart]'); await pg.wait_for_timeout(150)
+    check('Abschnitt mit Inhalt: Rückfrage vor dem Löschen', await pg.is_visible('#dlg'))
+    await pg.click('#dlgno'); await pg.wait_for_timeout(150)
+    check('Abbrechen behält den Abschnitt', await pg.locator('[data-part=pw1]').count() == 1)
+    check('keine Skriptfehler', not errs, '; '.join(errs))
+    await ctx.close()
+
 def http(path, data=None, headers=None):
     req = urllib.request.Request(f'http://localhost:{SRV_PORT}{path}', data=json.dumps(data).encode() if data else None, headers=headers or {}, method='POST' if data else 'GET')
     try:
@@ -743,7 +809,7 @@ async def main():
                 browser = await p.chromium.launch(**kw)
                 await test_claude(browser, fx); await test_server(browser); await test_direct(browser); await test_touch(browser)
                 await test_antworten(browser); await test_speicher(browser); await test_kein_html(browser); await test_artefakt(browser, fx); await test_einbau(browser); await test_projects(browser); await test_long(browser)
-                await test_import_logik(browser)
+                await test_import_logik(browser); await test_didaktik(browser)
                 await browser.close()
     finally:
         for pr in procs: pr.terminate()
