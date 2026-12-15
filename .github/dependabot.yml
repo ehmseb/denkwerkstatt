@@ -1,0 +1,14 @@
+# Dependabot: hält die GitHub Actions der drei Workflows (tests, pages, live-check) aktuell.
+# Die npm-Pakete in package.json und tests/ sind nur für Tests da; für sie kommen nur
+# Sicherheits-Updates (in den Repository-Einstellungen eingeschaltet), keine Versions-Updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+      time: "05:00"
+      timezone: Europe/Zurich
+    groups:
+      actions:
+        patterns: ["*"]
