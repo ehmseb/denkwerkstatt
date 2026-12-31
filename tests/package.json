@@ -3,7 +3,7 @@
   "private": true,
   "description": "Lokale Kopien der CDN-Bibliotheken für die End-to-End-Tests",
   "devDependencies": {
-    "mammoth": "1.8.0",
-    "pdfjs-dist": "3.11.174"
+    "mammoth": "1.12.3",
+    "pdfjs-dist": "6.5.438"
   }
 }
